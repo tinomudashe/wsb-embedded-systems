@@ -85,5 +85,5 @@
 // SoftAP provisioning & dashboard pairing
 #define AP_SETUP_SSID "WSB-CYD-Setup"
 #define AP_SETUP_PASS "merito2026"
-#define DASHBOARD_BASE_URL "https://wsbmerito.telemetry.164-92-227-240.sslip.io"
+#define DASHBOARD_BASE_URL "https://wsbtelemetry.pl"
 #define BOOTSTRAP_REFRESH_MS 600000UL

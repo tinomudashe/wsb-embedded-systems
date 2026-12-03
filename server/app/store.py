@@ -19,7 +19,7 @@ from .live import hub
 from .schemas import DeviceConfig, utcnow_iso
 
 PUBLIC_BASE_URL = os.environ.get(
-    "PUBLIC_BASE_URL", "https://wsbmerito.telemetry.164-92-227-240.sslip.io"
+    "PUBLIC_BASE_URL", "https://wsbtelemetry.pl"
 )
 MOSQUITTO_PASSWD_FILE = os.environ.get("MOSQUITTO_PASSWD_FILE", "/var/lib/wsb/mosquitto_passwd")
 

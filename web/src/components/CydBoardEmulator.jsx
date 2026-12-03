@@ -114,7 +114,7 @@ function buildVisualQrMatrix(text) {
   }
 
   let hash = 2166136261;
-  const s = text || 'https://wsbmerito.telemetry.164-92-227-240.sslip.io/';
+  const s = text || 'https://wsbtelemetry.pl/';
   for (let i = 0; i < s.length; i++) {
     hash ^= s.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
@@ -299,7 +299,7 @@ export default function CydBoardEmulator({
 
   const qrText = apPreview
     ? 'WIFI:T:WPA;S:WSB-CYD-Setup;P:merito2026;;'
-    : pairing?.pair_url || `https://wsbmerito.telemetry.164-92-227-240.sslip.io/?device=${deviceId}`;
+    : pairing?.pair_url || `https://wsbtelemetry.pl/?device=${deviceId}`;
 
   const qrMatrix = useMemo(() => buildVisualQrMatrix(qrText), [qrText]);
 
