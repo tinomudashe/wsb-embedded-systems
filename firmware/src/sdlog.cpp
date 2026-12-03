@@ -98,12 +98,21 @@ void giveMutex() {
   if (s_mutex) xSemaphoreGive(s_mutex);
 }
 
-// The TF slot and the XPT2046 touch panel share VSPI. Only needed for SD.
+// The TF slot and the XPT2046 touch panel share VSPI. ESP32 SPIClass::begin()
+// is a no-op while active, so call SPI.end() before re-attaching pins.
 void busToSdLocked() {
+  pinMode(PIN_TOUCH_CS, OUTPUT);
+  digitalWrite(PIN_TOUCH_CS, HIGH);
+  SPI.end();
   SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
 }
 
 void busToTouchLocked() {
+  pinMode(PIN_SD_CS, OUTPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+  pinMode(PIN_TOUCH_CS, OUTPUT);
+  digitalWrite(PIN_TOUCH_CS, HIGH);
+  SPI.end();
   SPI.begin(PIN_TOUCH_CLK, PIN_TOUCH_MISO, PIN_TOUCH_MOSI, PIN_TOUCH_CS);
 }
 
