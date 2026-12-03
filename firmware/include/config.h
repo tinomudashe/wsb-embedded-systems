@@ -11,7 +11,15 @@
 #endif
 
 // Firmware metadata
-#define FW_VERSION "1.0.0"
+#define FW_VERSION "1.1.0"
+
+// BLE GATT service & characteristic UUIDs + idle timeout
+#define BLE_ADV_IDLE_TIMEOUT_MS 300000UL
+#define BLE_SERVICE_UUID        "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_CHAR_TELEMETRY_UUID "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_CHAR_COMMAND_UUID   "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_CHAR_CONFIG_UUID    "6e400004-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_CHAR_OTA_UUID       "6e400005-b5a3-f393-e0a9-e50e24dcca9e"
 
 // Display / Backlight (TFT SPI pins configured via platformio.ini build_flags)
 #define PIN_TFT_BL 21

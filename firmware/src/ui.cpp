@@ -11,7 +11,9 @@
 #include <cmath>
 #include <esp_system.h>
 #include <ctime>
+#include "ble.h"
 #include "config.h"
+#include "ota.h"
 #include "portal.h"
 #include "power.h"
 #include "sdlog.h"
@@ -81,6 +83,7 @@ int s_splashLineY = 68;
 char s_lastQrPayload[196] = "";
 bool s_lastQrApMode = false;
 bool s_lastQrHasCreds = false;
+bool s_lastQrBleActive = false;
 int s_lastAqiBand = -99;
 
 // System tab REC control cache
@@ -202,11 +205,14 @@ void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedC
     }
   }
 
-  // 3. MQTT / HTTP state pill (x=128..164)
-  bool netReady = net.mqttConnected || (net.wifiConnected && net.httpHealthy);
+  // 3. MQTT / HTTP / BLE state pill (x=128..164)
+  BleStatus ble = bleGetStatus();
+  bool netReady = net.mqttConnected || (net.wifiConnected && net.httpHealthy) || ble.connected;
   const char* mqttTxt = net.mqttConnected ? "MQTT"
                       : (net.wifiConnected && net.httpHealthy) ? "HTTP"
-                                                               : "OFF";
+                      : ble.connected ? "BLE"
+                      : ble.advertising ? "PAIR"
+                                        : "OFF";
   if (netReady) {
     s_statusSpr.fillRoundRect(128, 3, 36, 17, 3, COL_WHITE);
     s_statusSpr.setTextDatum(MC_DATUM);
@@ -670,6 +676,75 @@ void drawBlueButton(int x, int y, int w, int h, const char* label) {
 }
 
 bool s_consentDrawn = false;
+bool s_otaOverlayWasActive = false;
+bool s_passkeyOverlayWasActive = false;
+uint32_t s_lastPasskeyPin = 0;
+
+void drawOtaOverlay(const OtaStatus& ota, bool full) {
+  if (full) {
+    s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
+    drawCardFrame(6, 28, 308, 178, true, 4);
+  }
+  s_tft.setTextDatum(TL_DATUM);
+  s_tft.setTextPadding(276);
+  s_tft.setTextFont(2);
+  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
+  char title[48];
+  snprintf(title, sizeof(title), "Firmware Update (%s)", ota.version[0] ? ota.version : "OTA");
+  s_tft.drawString(title, 18, 44);
+
+  s_tft.setTextFont(2);
+  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
+  s_tft.drawString(ota.stage[0] ? ota.stage : "Updating...", 18, 74);
+
+  // Progress bar frame (x=18..302, y=108..126)
+  constexpr int barX = 18;
+  constexpr int barY = 108;
+  constexpr int barW = 284;
+  constexpr int barH = 18;
+  s_tft.drawRoundRect(barX, barY, barW, barH, 4, COL_BORDER);
+  int innerW = ((barW - 4) * constrain(static_cast<int>(ota.pct), 0, 100)) / 100;
+  if (innerW > 0) {
+    s_tft.fillRect(barX + 2, barY + 2, innerW, barH - 4, COL_BLUE);
+  }
+  if (innerW < (barW - 4)) {
+    s_tft.fillRect(barX + 2 + innerW, barY + 2, (barW - 4) - innerW, barH - 4, COL_SURFACE_ALT);
+  }
+
+  char pctBuf[16];
+  snprintf(pctBuf, sizeof(pctBuf), "%u%%", static_cast<unsigned>(ota.pct));
+  s_tft.setTextDatum(TC_DATUM);
+  s_tft.setTextPadding(80);
+  s_tft.setTextFont(4);
+  s_tft.setTextColor(COL_BLUE, COL_CARD, true);
+  s_tft.drawString(pctBuf, 160, 138);
+
+  s_tft.setTextFont(1);
+  s_tft.setTextPadding(276);
+  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
+  s_tft.drawString("Keep power connected until reboot completes.", 160, 180);
+}
+
+void drawBlePasskeyOverlay(uint32_t passkey) {
+  s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
+  drawCardFrame(6, 28, 308, 178, true, 4);
+  s_tft.setTextDatum(TC_DATUM);
+  s_tft.setTextPadding(280);
+  s_tft.setTextFont(2);
+  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
+  s_tft.drawString("Bluetooth Pairing Code", 160, 44);
+
+  char pinBuf[16];
+  snprintf(pinBuf, sizeof(pinBuf), "%06lu", static_cast<unsigned long>(passkey));
+  s_tft.setTextFont(6);
+  s_tft.setTextColor(COL_BLUE, COL_CARD, true);
+  s_tft.drawString(pinBuf, 160, 82);
+
+  s_tft.setTextFont(2);
+  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
+  s_tft.drawString("Enter this 6-digit PIN in your", 160, 150);
+  s_tft.drawString("browser / OS Bluetooth prompt.", 160, 168);
+}
 
 void drawConsentPrompt() {
   drawCardFrame(6, 28, 308, 178, true, 4);
@@ -747,13 +822,18 @@ void drawQrPage(const NetStatus& net, bool fullRedraw) {
     snprintf(qrPayload, sizeof(qrPayload), "%s/?device=%s", DASHBOARD_BASE_URL, id);
   }
 
-  bool modeChanged = (inApMode != s_lastQrApMode) || (hasCreds != s_lastQrHasCreds);
+  BleStatus ble = bleGetStatus();
+  bool bleActive = ble.advertising || ble.connected;
+  bool modeChanged = (inApMode != s_lastQrApMode) ||
+                     (hasCreds != s_lastQrHasCreds) ||
+                     (bleActive != s_lastQrBleActive);
   bool qrChanged = (strcmp(qrPayload, s_lastQrPayload) != 0);
 
   if (fullRedraw || modeChanged) {
     s_tft.fillRect(156, TOP_BAR_H, SCREEN_W - 156, CONTENT_H, COL_BG);
     s_lastQrApMode = inApMode;
     s_lastQrHasCreds = hasCreds;
+    s_lastQrBleActive = bleActive;
     drawQrHeaderPill(inApMode ? "1. Scan for Wi-Fi" : "Phone Sign-In QR");
   }
 
@@ -795,14 +875,11 @@ void drawQrPage(const NetStatus& net, bool fullRedraw) {
 
     if (fullRedraw || modeChanged) {
       if (hasCreds) {
-        drawBlueButton(160, 174, 148, 28, "Exit Setup");
+        drawBlueButton(160, 174, 72, 28, "Exit AP");
       } else {
-        s_tft.fillRect(160, 174, 148, 28, COL_BG);
-        s_tft.setTextFont(1);
-        s_tft.setTextPadding(148);
-        s_tft.setTextColor(COL_MUTED, COL_BG, true);
-        s_tft.drawString("2. Save Wi-Fi on phone", 160, 184);
+        drawBlueButton(160, 174, 72, 28, "AP On");
       }
+      drawBlueButton(236, 174, 72, 28, bleActive ? "BLE Off" : "BLE Pair");
     }
   } else {
     s_tft.setTextFont(2);
@@ -839,7 +916,8 @@ void drawQrPage(const NetStatus& net, bool fullRedraw) {
     s_tft.drawString(buf, 160, 148);
 
     if (fullRedraw || modeChanged) {
-      drawBlueButton(160, 174, 148, 28, "Wi-Fi Setup");
+      drawBlueButton(160, 174, 72, 28, "Wi-Fi");
+      drawBlueButton(236, 174, 72, 28, bleActive ? "BLE Off" : "BLE Pair");
     }
   }
 }
@@ -1140,11 +1218,13 @@ void uiPollTouch() {
     return;
   }
 
-  // Page 2 [ Wi-Fi Setup ] / [ Exit Setup ] button (x=158..312, y=170..205)
+  // Page 2 [ Wi-Fi / Exit AP ] (x=158..233) & [ BLE Pair / BLE Off ] (x=234..312), y=170..205
   UiPage curPage = uiGetPage();
   if (curPage == PAGE_QR && mappedX >= 158 && mappedX <= 312 &&
       mappedY >= 170 && mappedY <= 205) {
-    if (portalIsActive()) {
+    if (mappedX >= 234) {
+      bleToggle();
+    } else if (portalIsActive()) {
       if (settingsHasWifiCredentials()) {
         portalStop();
         Serial.println("[UI] Exit Setup tapped -> stopping SoftAP");
@@ -1273,6 +1353,33 @@ void uiUpdate(const EnvReading& env,
   }
 
   drawStatusBar(gps, net, bufferedCount);
+
+  OtaStatus ota = otaGetStatus();
+  if (ota.active) {
+    drawOtaOverlay(ota, full || !s_otaOverlayWasActive);
+    s_otaOverlayWasActive = true;
+    return;
+  }
+  if (s_otaOverlayWasActive) {
+    s_otaOverlayWasActive = false;
+    s_needFullPageRedraw.store(true);
+    return;
+  }
+
+  BleStatus ble = bleGetStatus();
+  if (ble.passkeyVisible) {
+    if (full || !s_passkeyOverlayWasActive || ble.passkey != s_lastPasskeyPin) {
+      s_lastPasskeyPin = ble.passkey;
+      drawBlePasskeyOverlay(ble.passkey);
+    }
+    s_passkeyOverlayWasActive = true;
+    return;
+  }
+  if (s_passkeyOverlayWasActive) {
+    s_passkeyOverlayWasActive = false;
+    s_needFullPageRedraw.store(true);
+    return;
+  }
 
   if (cfg.gps_consent == GPS_CONSENT_PENDING) {
     if (full || !s_consentDrawn) {

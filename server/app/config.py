@@ -18,6 +18,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 DB_PATH = Path(os.environ.get("DB_PATH", BASE_DIR / "data" / "telemetry.db"))
 STATIC_DIR = Path(os.environ.get("STATIC_DIR", BASE_DIR / "static"))
+FIRMWARE_DIR = Path(os.environ.get("FIRMWARE_DIR", DB_PATH.parent / "firmware"))
+MAX_FIRMWARE_BYTES = int(os.environ.get("MAX_FIRMWARE_BYTES", str(2 * 1024 * 1024)))
 
 JWT_SECRET = _required("JWT_SECRET")
 JWT_TTL_HOURS = int(os.environ.get("JWT_TTL_HOURS", "12"))

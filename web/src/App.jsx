@@ -15,6 +15,8 @@ import ProfileModal from './components/ProfileModal';
 import GpsConsentModal from './components/GpsConsentModal';
 import { describeOffset } from './components/GpsPrivacyControls';
 import RegisterDeviceModal from './components/RegisterDeviceModal';
+import FirmwareBluetoothPanel from './components/FirmwareBluetoothPanel';
+import { WsbBleClient } from './lib/bleClient';
 
 const LS = typeof window !== 'undefined' ? window.localStorage : null;
 
@@ -63,6 +65,12 @@ function describeCommandToast(payload, deviceId) {
       return `Stopped ride recording on ${unit} — uploading track to dashboard`;
     case 'sync_rides':
       return `Requested immediate upload of queued ride files on ${unit}`;
+    case 'ble_start':
+      return `Enabled Bluetooth pairing mode on ${unit} for 5 minutes`;
+    case 'ble_stop':
+      return `Turned off Bluetooth advertising on ${unit}`;
+    case 'ota_update':
+      return `Triggered wireless OTA firmware update on ${unit}`;
     case 'reboot':
       return `Restarting ${unit} board — reconnecting in ~5 seconds`;
     default:
@@ -118,6 +126,17 @@ export default function App() {
   const [requestedRideId, setRequestedRideId] = useState(null);
   const [selectedRideDetail, setSelectedRideDetail] = useState(null);
   const [logSearchQuery, setLogSearchQuery] = useState('');
+  const [bleState, setBleState] = useState({
+    connected: false,
+    connecting: false,
+    name: '',
+    packets: 0,
+    relayToServer: true,
+  });
+
+  const bleClientRef = useRef(null);
+  const bleRelayRef = useRef(true);
+  bleRelayRef.current = bleState.relayToServer;
 
   const deviceIdRef = useRef(deviceId);
   deviceIdRef.current = deviceId;
@@ -550,6 +569,17 @@ export default function App() {
   }
 
   async function handleSendCommand(payload, customToast) {
+    if (bleClientRef.current?.connected && payload?.cmd !== 'ota_update') {
+      try {
+        await bleClientRef.current.sendCommand(payload);
+        if (customToast !== null) {
+          showToast(customToast || `${describeCommandToast(payload, deviceId)} (via Bluetooth)`);
+        }
+        return { ok: true, sent: true, transport: 'ble', command: payload };
+      } catch {
+        // Fall back to server MQTT dispatch if BLE write fails
+      }
+    }
     const res = await api(`/api/devices/${encodeURIComponent(deviceId)}/command`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -558,6 +588,96 @@ export default function App() {
       showToast(customToast || describeCommandToast(payload, deviceId));
     }
     return res;
+  }
+
+  async function handleConnectBle() {
+    if (!bleClientRef.current) {
+      bleClientRef.current = new WsbBleClient();
+    }
+    setBleState((prev) => ({ ...prev, connecting: true }));
+    try {
+      const info = await bleClientRef.current.connect({
+        onTelemetry: async (pkt) => {
+          setBleState((prev) => ({ ...prev, packets: prev.packets + 1 }));
+          setPulse(true);
+          setTimeout(() => setPulse(false), 380);
+
+          const flat = {
+            ts: pkt.ts || new Date().toISOString(),
+            seq: pkt.seq,
+            transport: 'ble',
+            gps_fix: pkt.gps?.fix ? 1 : 0,
+            lat: pkt.gps?.fix ? pkt.gps.lat : null,
+            lon: pkt.gps?.fix ? pkt.gps.lon : null,
+            alt: pkt.gps?.alt ?? null,
+            speed_kmh: pkt.gps?.speed_kmh ?? null,
+            course: pkt.gps?.course ?? null,
+            sats: pkt.gps?.sats ?? null,
+            hdop: pkt.gps?.hdop ?? null,
+            temp_c: pkt.env?.temp_c ?? null,
+            humidity: pkt.env?.humidity ?? null,
+            pressure_hpa: pkt.env?.pressure_hpa ?? null,
+            gas_kohm: pkt.env?.gas_kohm ?? null,
+            aqi: pkt.env?.aqi ?? null,
+            aqi_source: pkt.env?.aqi_source ?? null,
+            eco2_ppm: pkt.env?.eco2_ppm ?? null,
+            tvoc_ppb: pkt.env?.tvoc_ppb ?? null,
+            rssi: pkt.sys?.rssi ?? null,
+            heap: pkt.sys?.heap ?? null,
+            fw: pkt.sys?.fw ?? null,
+          };
+          setDetail((prev) => (prev ? { ...prev, latest: { ...(prev.latest || {}), ...flat } } : prev));
+
+          const targetId = pkt.device_id || deviceIdRef.current;
+          if (bleRelayRef.current && targetId) {
+            try {
+              await api(`/api/devices/${encodeURIComponent(targetId)}/ble-ingest`, {
+                method: 'POST',
+                body: JSON.stringify(pkt),
+              });
+            } catch {
+              // Offline or unreachable server: local live UI still updates
+            }
+          }
+        },
+        onDisconnect: () => {
+          setBleState((prev) => ({ ...prev, connected: false, connecting: false, name: '' }));
+          showToast('Bluetooth disconnected from ESP32', 'warn');
+        },
+      });
+      setBleState((prev) => ({
+        ...prev,
+        connected: true,
+        connecting: false,
+        name: info.name,
+        packets: 0,
+      }));
+      showToast(`Connected to ${info.name} over Bluetooth`);
+    } catch (err) {
+      setBleState((prev) => ({ ...prev, connected: false, connecting: false }));
+      if (err?.name !== 'NotFoundError') {
+        showToast(err.message || 'Bluetooth connection failed', 'err');
+      }
+    }
+  }
+
+  function handleDisconnectBle() {
+    bleClientRef.current?.disconnect();
+    setBleState((prev) => ({ ...prev, connected: false, connecting: false, name: '' }));
+  }
+
+  async function handleProvisionWifiBle(ssid, pass) {
+    if (!bleClientRef.current?.connected) {
+      throw new Error('Connect to the ESP32 via Bluetooth first');
+    }
+    await bleClientRef.current.writeConfig({ wifi_ssid: ssid, wifi_pass: pass });
+  }
+
+  async function handleFlashFirmwareBle(arrayBuffer, opts) {
+    if (!bleClientRef.current?.connected) {
+      throw new Error('Connect to the ESP32 via Bluetooth first');
+    }
+    return bleClientRef.current.flashFirmware(arrayBuffer, opts);
   }
 
   async function handleSimulatePacket(payload) {
@@ -744,6 +864,9 @@ export default function App() {
               latest={detail?.latest}
               seriesPoints={seriesPoints}
               config={detail?.config}
+              bleState={bleState}
+              onConnectBle={handleConnectBle}
+              onDisconnectBle={handleDisconnectBle}
               onSendCommand={handleSendCommand}
               onSimulatePacket={handleSimulatePacket}
               onNotify={showToast}
@@ -751,14 +874,30 @@ export default function App() {
           )}
 
           {activeRoute === '/calibration' && (
-            <CalibrationPanel
-              device={device}
-              latest={detail?.latest}
-              stats={detail?.stats_24h}
-              mqtt={detail?.mqtt}
-              config={detail?.config}
-              onSaveConfig={handleSaveConfig}
-            />
+            <>
+              <CalibrationPanel
+                device={device}
+                latest={detail?.latest}
+                stats={detail?.stats_24h}
+                mqtt={detail?.mqtt}
+                config={detail?.config}
+                onSaveConfig={handleSaveConfig}
+              />
+
+              <FirmwareBluetoothPanel
+                device={device}
+                deviceId={deviceId}
+                api={api}
+                bleState={bleState}
+                onConnectBle={handleConnectBle}
+                onDisconnectBle={handleDisconnectBle}
+                onToggleBleRelay={(v) => setBleState((prev) => ({ ...prev, relayToServer: v }))}
+                onProvisionWifiBle={handleProvisionWifiBle}
+                onFlashFirmwareBle={handleFlashFirmwareBle}
+                onSendCommand={handleSendCommand}
+                onNotify={showToast}
+              />
+            </>
           )}
 
           {activeRoute === '/logs' && (

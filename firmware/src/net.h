@@ -33,4 +33,7 @@ void netRequestStatusPublish();
 void netRequestRideUpload();
 // Queue the touchscreen GPS consent decision for upload to the dashboard.
 void netRequestGpsConsentSync();
+void netNotifyWifiCredentialsChanged();
+void netNotifyGpsBaudChanged(uint32_t baud);
+void netExecuteCommandJson(const char* json, size_t len);
 void netLogEvent(const char* level, const char* event, const char* detail);

@@ -138,6 +138,9 @@ export default function CydBoardEmulator({
   latest,
   seriesPoints,
   config,
+  bleState,
+  onConnectBle,
+  onDisconnectBle,
   onSendCommand,
   onSimulatePacket,
   onNotify,
@@ -993,6 +996,15 @@ export default function CydBoardEmulator({
                       onChange={() => handleToggleUsbSerial()}
                       label="USB Serial Monitor (115200 baud)"
                     />
+                    <SwitchField
+                      checked={Boolean(bleState?.connected)}
+                      onChange={(want) => (want ? onConnectBle?.() : onDisconnectBle?.())}
+                      label={
+                        bleState?.connected
+                          ? `Bluetooth Connected (${bleState.name})`
+                          : 'Bluetooth (BLE) Direct Link'
+                      }
+                    />
                   </div>
 
                   {usbConnected && (
@@ -1004,7 +1016,17 @@ export default function CydBoardEmulator({
                   )}
 
                   <div className="cfg-field">
-                    <span className="cfg-label">Hardware Reset</span>
+                    <span className="cfg-label">Wireless &amp; Hardware Actions</span>
+                    <button
+                      type="button"
+                      className="btn cyd-full-btn"
+                      onClick={() => {
+                        setTftToast('Starting Wi-Fi OTA update...');
+                        onSendCommand({ cmd: 'ota_update' });
+                      }}
+                    >
+                      Install Latest OTA Firmware
+                    </button>
                     <button
                       type="button"
                       className="btn cyd-full-btn"

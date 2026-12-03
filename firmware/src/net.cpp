@@ -12,8 +12,10 @@
 #include <freertos/task.h>
 #include <sys/time.h>
 
+#include "ble.h"
 #include "config.h"
 #include "gps.h"
+#include "ota.h"
 #include "portal.h"
 #include "power.h"
 #include "sdlog.h"
@@ -42,6 +44,7 @@ NetStatus s_status;
 DeviceLogEntry s_logRing[LOG_BUFFER_CAPACITY];
 size_t s_logHead = 0;
 size_t s_logCount = 0;
+std::atomic<bool> s_bleCredsUpdated{false};
 
 WiFiClient s_mqttWifiClient;
 PubSubClient s_mqtt(s_mqttWifiClient);
@@ -137,8 +140,11 @@ void publishOnlineStatus() {
   doc["rec_elapsed_s"] = sdlogElapsedSeconds();
   doc["rec_pending"] = static_cast<uint32_t>(sdlogPendingCount());
   doc["rec_parked"] = static_cast<uint32_t>(sdlogProblemCount());
+  BleStatus ble = bleGetStatus();
+  doc["ble_active"] = (ble.advertising || ble.connected);
+  doc["ble_connected"] = ble.connected;
 
-  char payload[384];
+  char payload[448];
   size_t len = serializeJson(doc, payload, sizeof(payload));
   if (len > 0) {
     bool ok = s_mqtt.publish(s_topicStatus, payload, true);
@@ -147,94 +153,112 @@ void publishOnlineStatus() {
   }
 }
 
+void executeCommandPayload(const char* payload, size_t length) {
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload, length);
+  if (err || !doc.is<JsonObject>()) {
+    Serial.printf("[CMD] JSON parse error: %s\n", err.c_str());
+    return;
+  }
+  const char* cmd = doc["cmd"] | "";
+  if (strcmp(cmd, "set_page") == 0) {
+    int p = doc["page"] | 0;
+    p = constrain(p, 0, static_cast<int>(PAGE_COUNT) - 1);
+    uiSetPage(static_cast<UiPage>(p));
+    netRequestStatusPublish();
+    char detail[64];
+    snprintf(detail, sizeof(detail), "Switched UI page to %d", p);
+    netLogEvent("INFO", "cmd", detail);
+  } else if (strcmp(cmd, "toast") == 0) {
+    const char* msg = doc["message"] | "Remote ping";
+    uiShowToast(msg, 4000);
+    netLogEvent("INFO", "cmd", "Displayed remote toast");
+  } else if (strcmp(cmd, "led") == 0) {
+    const char* mode = doc["mode"] | "auto";
+    powerSetLedOverride(mode);
+    netRequestStatusPublish();
+    char detail[64];
+    snprintf(detail, sizeof(detail), "LED mode set to %s", powerGetLedMode());
+    netLogEvent("INFO", "cmd", detail);
+  } else if (strcmp(cmd, "screen") == 0) {
+    if (!doc["brightness"].isNull()) {
+      int b = constrain(doc["brightness"].as<int>(), 0, 255);
+      settingsSetDisplayBrightness(static_cast<uint8_t>(b));
+    }
+    const char* st = doc["state"] | "wake";
+    powerSetRemoteScreenState(st);
+    netRequestStatusPublish();
+    char detail[64];
+    snprintf(detail, sizeof(detail), "Screen state set to %s", st);
+    netLogEvent("INFO", "cmd", detail);
+  } else if (strcmp(cmd, "sample_now") == 0) {
+    s_forceSampleNow.store(true);
+    netLogEvent("INFO", "cmd", "Immediate telemetry sample requested");
+  } else if (strcmp(cmd, "start_ap") == 0) {
+    portalStart();
+    uiSetPage(PAGE_QR);
+    netRequestStatusPublish();
+    netLogEvent("INFO", "cmd", "Started SoftAP provisioning mode");
+  } else if (strcmp(cmd, "stop_ap") == 0) {
+    portalStop();
+    netRequestStatusPublish();
+    netLogEvent("INFO", "cmd", "Stopped SoftAP provisioning mode");
+  } else if (strcmp(cmd, "invert") == 0) {
+    uiToggleInvertDisplay();
+    uiShowToast(uiIsDisplayInverted() ? "Display Inv: ON" : "Display Inv: OFF", 2500);
+    netRequestStatusPublish();
+    netLogEvent("INFO", "cmd", "Toggled display inversion");
+  } else if (strcmp(cmd, "start_ride") == 0) {
+    if (sdlogStart()) {
+      s_forceSampleNow.store(true);
+      uiShowToast("Ride REC started", 2500);
+      netLogEvent("INFO", "cmd", "Remote ride recording started");
+    } else {
+      uiShowToast("REC failed: wait for clock", 3500);
+      netLogEvent("WARN", "cmd", "Remote ride recording start failed");
+    }
+    netRequestStatusPublish();
+  } else if (strcmp(cmd, "stop_ride") == 0) {
+    bool ok = sdlogStop();
+    netRequestRideUpload();
+    uiShowToast(ok ? "Ride saved - uploading" : "Ride stopped (check logs)", 2500);
+    netLogEvent("INFO", "cmd", "Remote ride recording stopped");
+    netRequestStatusPublish();
+  } else if (strcmp(cmd, "sync_rides") == 0) {
+    netRequestRideUpload();
+    uiShowToast("Syncing queued rides...", 2500);
+    netLogEvent("INFO", "cmd", "Remote ride sync requested");
+    netRequestStatusPublish();
+  } else if (strcmp(cmd, "ble_start") == 0) {
+    bleStartAdvertising();
+    netRequestStatusPublish();
+  } else if (strcmp(cmd, "ble_stop") == 0) {
+    bleStop();
+    netRequestStatusPublish();
+  } else if (strcmp(cmd, "ota_update") == 0) {
+    const char* path = doc["path"] | "";
+    const char* ver = doc["version"] | "latest";
+    const char* sha = doc["sha256"] | "";
+    powerSetRemoteScreenState("wake");
+    otaRequestHttpUpdate(path, ver, sha);
+    uiShowToast("Starting OTA update...", 3000);
+    netLogEvent("INFO", "ota_start", "Remote Wi-Fi OTA update requested");
+  } else if (strcmp(cmd, "reboot") == 0) {
+    netLogEvent("INFO", "cmd", "Remote reboot requested");
+    flushDeviceLogs();
+    delay(200);
+    ESP.restart();
+  } else {
+    Serial.printf("[CMD] Unknown cmd: %s\n", cmd);
+  }
+}
+
 void mqttCallback(char* topic, uint8_t* payload, unsigned int length) {
   if (!topic || !payload || length == 0) return;
 
   if (strcmp(topic, s_topicCmd) == 0) {
     Serial.printf("[MQTT] Received command on %s (%u bytes)\n", topic, length);
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, payload, length);
-    if (err || !doc.is<JsonObject>()) {
-      Serial.printf("[MQTT] Command JSON parse error: %s\n", err.c_str());
-      return;
-    }
-    const char* cmd = doc["cmd"] | "";
-    if (strcmp(cmd, "set_page") == 0) {
-      int p = doc["page"] | 0;
-      p = constrain(p, 0, static_cast<int>(PAGE_COUNT) - 1);
-      uiSetPage(static_cast<UiPage>(p));
-      netRequestStatusPublish();
-      char detail[64];
-      snprintf(detail, sizeof(detail), "Switched UI page to %d", p);
-      netLogEvent("INFO", "cmd", detail);
-    } else if (strcmp(cmd, "toast") == 0) {
-      const char* msg = doc["message"] | "Remote ping";
-      uiShowToast(msg, 4000);
-      netLogEvent("INFO", "cmd", "Displayed remote toast");
-    } else if (strcmp(cmd, "led") == 0) {
-      const char* mode = doc["mode"] | "auto";
-      powerSetLedOverride(mode);
-      netRequestStatusPublish();
-      char detail[64];
-      snprintf(detail, sizeof(detail), "LED mode set to %s", powerGetLedMode());
-      netLogEvent("INFO", "cmd", detail);
-    } else if (strcmp(cmd, "screen") == 0) {
-      if (!doc["brightness"].isNull()) {
-        int b = constrain(doc["brightness"].as<int>(), 0, 255);
-        settingsSetDisplayBrightness(static_cast<uint8_t>(b));
-      }
-      const char* st = doc["state"] | "wake";
-      powerSetRemoteScreenState(st);
-      netRequestStatusPublish();
-      char detail[64];
-      snprintf(detail, sizeof(detail), "Screen state set to %s", st);
-      netLogEvent("INFO", "cmd", detail);
-    } else if (strcmp(cmd, "sample_now") == 0) {
-      s_forceSampleNow.store(true);
-      netLogEvent("INFO", "cmd", "Immediate telemetry sample requested");
-    } else if (strcmp(cmd, "start_ap") == 0) {
-      portalStart();
-      uiSetPage(PAGE_QR);
-      netRequestStatusPublish();
-      netLogEvent("INFO", "cmd", "Started SoftAP provisioning mode");
-    } else if (strcmp(cmd, "stop_ap") == 0) {
-      portalStop();
-      netRequestStatusPublish();
-      netLogEvent("INFO", "cmd", "Stopped SoftAP provisioning mode");
-    } else if (strcmp(cmd, "invert") == 0) {
-      uiToggleInvertDisplay();
-      uiShowToast(uiIsDisplayInverted() ? "Display Inv: ON" : "Display Inv: OFF", 2500);
-      netRequestStatusPublish();
-      netLogEvent("INFO", "cmd", "Toggled display inversion");
-    } else if (strcmp(cmd, "start_ride") == 0) {
-      if (sdlogStart()) {
-        s_forceSampleNow.store(true);
-        uiShowToast("Ride REC started", 2500);
-        netLogEvent("INFO", "cmd", "Remote ride recording started");
-      } else {
-        uiShowToast("REC failed: wait for clock", 3500);
-        netLogEvent("WARN", "cmd", "Remote ride recording start failed");
-      }
-      netRequestStatusPublish();
-    } else if (strcmp(cmd, "stop_ride") == 0) {
-      bool ok = sdlogStop();
-      netRequestRideUpload();
-      uiShowToast(ok ? "Ride saved - uploading" : "Ride stopped (check logs)", 2500);
-      netLogEvent("INFO", "cmd", "Remote ride recording stopped");
-      netRequestStatusPublish();
-    } else if (strcmp(cmd, "sync_rides") == 0) {
-      netRequestRideUpload();
-      uiShowToast("Syncing queued rides...", 2500);
-      netLogEvent("INFO", "cmd", "Remote ride sync requested");
-      netRequestStatusPublish();
-    } else if (strcmp(cmd, "reboot") == 0) {
-      netLogEvent("INFO", "cmd", "Remote reboot requested");
-      flushDeviceLogs();
-      delay(200);
-      ESP.restart();
-    } else {
-      Serial.printf("[MQTT] Unknown cmd: %s\n", cmd);
-    }
+    executeCommandPayload(reinterpret_cast<const char*>(payload), length);
     return;
   }
 
@@ -732,7 +756,9 @@ void netTaskFn(void* param) {
   for (;;) {
     portalUpdate();
 
-    if (portalConsumeCredentialsSaved()) {
+    if (portalConsumeCredentialsSaved() || s_bleCredsUpdated.exchange(false)) {
+      WiFi.disconnect(false, false);
+      WiFi.mode(WIFI_STA);
       DeviceCredentials cred = settingsGetCredentials();
       syncDeviceTopics(cred.device_id.c_str());
       s_lastWifiAttemptMs = 0;
@@ -846,6 +872,7 @@ void netTaskFn(void* param) {
     }
 
     if (!portalIsActive()) {
+      otaPollHttpUpdate(cred);
       ensureMqtt(cred);
       flushDeviceLogs();
       flushTelemetry(cred);
@@ -975,6 +1002,19 @@ void netRequestStatusPublish() {
 
 void netRequestGpsConsentSync() {
   s_gpsConsentSyncNeeded.store(true);
+}
+
+void netNotifyWifiCredentialsChanged() {
+  s_bleCredsUpdated.store(true);
+}
+
+void netNotifyGpsBaudChanged(uint32_t baud) {
+  s_pendingGpsBaud.store(baud);
+}
+
+void netExecuteCommandJson(const char* json, size_t len) {
+  if (!json || len == 0) return;
+  executeCommandPayload(json, len);
 }
 
 void netRequestRideUpload() {

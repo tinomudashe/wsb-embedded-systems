@@ -1,8 +1,10 @@
 #include <Arduino.h>
 
+#include "ble.h"
 #include "config.h"
 #include "gps.h"
 #include "net.h"
+#include "ota.h"
 #include "portal.h"
 #include "power.h"
 #include "sdlog.h"
@@ -71,6 +73,8 @@ void setup() {
   uiSplashStep(sdOk, storageLabel);
 
   telemetryInit();
+  otaInit();
+  bleInit();
   netInit();
 
   char bootDetail[96];
@@ -137,6 +141,8 @@ void loop() {
 
   sensorsUpdate(cfg);
   gpsUpdate();
+  bleUpdate();
+  otaConfirmBootIfPending();
 
   NetStatus net = netGetStatus();
   powerUpdate(cfg, net.wifiConnected, net.mqttConnected, net.httpHealthy, netGetSendPulseSeq());
@@ -163,6 +169,7 @@ void loop() {
                                                   net.wifiConnected, net.rssi,
                                                   ntpOk, ntpEpochMs, canSendLive);
     telemetryBufferPush(sample);
+    bleNotifyTelemetry(sample);
     sdlogWriteSample(sample);
     if (sdlogReachedLimit()) {
       sdlogStop();

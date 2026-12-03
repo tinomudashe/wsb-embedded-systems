@@ -341,6 +341,9 @@ class DeviceCommandRequest(BaseModel):
         "start_ride",
         "stop_ride",
         "sync_rides",
+        "ble_start",
+        "ble_stop",
+        "ota_update",
         "reboot",
         "invert",
     ]
@@ -349,6 +352,7 @@ class DeviceCommandRequest(BaseModel):
     mode: Literal["auto", "blue", "green", "red", "off"] | None = None
     state: Literal["wake", "dim", "off"] | None = None
     brightness: int | None = Field(default=None, ge=5, le=255)
+    version: str | None = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
 
 
 class SaveLiveRideRequest(BaseModel):

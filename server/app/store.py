@@ -5,16 +5,18 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import bcrypt
 
-from . import db
+from . import config, db
 from .live import hub
 from .schemas import DeviceConfig, utcnow_iso
 
@@ -779,3 +781,94 @@ def update_profile(username: str, full_name: str, email: str, role: str) -> dict
 
 def touch_login(username: str) -> None:
     db.execute("UPDATE users SET last_login = ? WHERE username = ?", (utcnow_iso(), username))
+
+
+# ---------------- OTA firmware releases ----------------
+
+_FW_VER_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+def firmware_dir() -> Path:
+    d = config.FIRMWARE_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def firmware_file_path(filename: str) -> Path:
+    safe = os.path.basename(filename or "")
+    return firmware_dir() / safe
+
+
+def validate_firmware_version(version: str) -> str:
+    v = (version or "").strip()
+    if not _FW_VER_RE.match(v):
+        raise ValueError("version must be 1-32 characters of letters, digits, '.', '_', or '-'")
+    return v
+
+
+def save_firmware_release(version: str, raw: bytes, notes: str = "", uploaded_by: str | None = None) -> dict:
+    ver = validate_firmware_version(version)
+    if not raw:
+        raise ValueError("firmware binary is empty")
+    if len(raw) > config.MAX_FIRMWARE_BYTES:
+        raise ValueError(f"firmware exceeds {config.MAX_FIRMWARE_BYTES} byte limit")
+    if raw[0] != 0xE9:
+        raise ValueError("invalid ESP32 firmware image (missing 0xE9 magic header)")
+
+    sha = hashlib.sha256(raw).hexdigest()
+    filename = f"wsb-cyd-{ver}.bin"
+    dest = firmware_file_path(filename)
+    tmp = dest.with_suffix(".bin.tmp")
+    tmp.write_bytes(raw)
+    os.replace(tmp, dest)
+
+    clean_notes = (notes or "").strip()[:400]
+    created_at = utcnow_iso()
+    db.execute(
+        """INSERT INTO firmware_releases (version, filename, sha256, size_bytes, notes, uploaded_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(version) DO UPDATE SET
+             filename = excluded.filename,
+             sha256 = excluded.sha256,
+             size_bytes = excluded.size_bytes,
+             notes = excluded.notes,
+             uploaded_by = excluded.uploaded_by,
+             created_at = excluded.created_at""",
+        (ver, filename, sha, len(raw), clean_notes, uploaded_by, created_at),
+    )
+    rel = get_firmware_release(ver)
+    assert rel is not None
+    add_log("server", "firmware_upload",
+            f"Firmware v{ver} uploaded by '{uploaded_by or 'system'}' ({len(raw)} bytes, sha256={sha[:12]})")
+    hub.publish({"type": "firmware", "action": "uploaded", "release": rel})
+    return rel
+
+
+def list_firmware_releases(limit: int = 30) -> list[dict]:
+    return db.query(
+        "SELECT * FROM firmware_releases ORDER BY created_at DESC LIMIT ?",
+        (limit,),
+    )
+
+
+def get_firmware_release(version: str) -> dict | None:
+    return db.one("SELECT * FROM firmware_releases WHERE version = ?", (version,))
+
+
+def latest_firmware_release() -> dict | None:
+    return db.one("SELECT * FROM firmware_releases ORDER BY created_at DESC LIMIT 1")
+
+
+def delete_firmware_release(version: str, user: str | None = None) -> bool:
+    rel = get_firmware_release(version)
+    if not rel:
+        return False
+    db.execute("DELETE FROM firmware_releases WHERE version = ?", (version,))
+    path = firmware_file_path(rel["filename"])
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    add_log("server", "firmware_delete", f"Firmware v{version} deleted by '{user or 'system'}'")
+    hub.publish({"type": "firmware", "action": "deleted", "version": version})
+    return True

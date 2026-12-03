@@ -529,6 +529,42 @@ def device_config(device_id: str = Depends(auth.require_device)):
     return store.device_config_payload(device_id) or {"version": 0, **DeviceConfig().model_dump()}
 
 
+@app.get("/api/device/firmware/latest")
+def device_firmware_latest(device_id: str = Depends(auth.require_device)):
+    rel = store.latest_firmware_release()
+    if not rel:
+        return {"available": False}
+    return {
+        "available": True,
+        "version": rel["version"],
+        "sha256": rel["sha256"],
+        "size_bytes": rel["size_bytes"],
+        "notes": rel["notes"],
+        "path": f"/api/device/firmware/{rel['version']}.bin",
+        "created_at": rel["created_at"],
+    }
+
+
+@app.get("/api/device/firmware/{version}.bin")
+def device_firmware_binary(version: str, device_id: str = Depends(auth.require_device)):
+    rel = store.get_firmware_release(version)
+    if not rel:
+        raise HTTPException(404, "firmware release not found")
+    path = store.firmware_file_path(rel["filename"])
+    if not path.is_file():
+        raise HTTPException(404, "firmware binary missing on disk")
+    store.add_log("device", "ota_download", f"Downloading firmware v{rel['version']} ({rel['size_bytes']} B)", device_id=device_id)
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=rel["filename"],
+        headers={
+            "X-Firmware-Version": rel["version"],
+            "X-Firmware-Sha256": rel["sha256"],
+        },
+    )
+
+
 @app.post("/api/devices/{device_id}/rides")
 async def upload_ride(device_id: str, request: Request, auth_device: str = Depends(auth.require_device)):
     """Upload a CSV ride recorded on the device SD card (raw text/csv or multipart `file`)."""
@@ -818,6 +854,14 @@ def put_config(device_id: str, update: DeviceConfigUpdate, user: str = Depends(a
 def send_device_command(device_id: str, body: DeviceCommandRequest, user: str = Depends(auth.require_user)):
     d = _device_or_404(device_id)
     payload = body.model_dump(exclude_none=True)
+    if body.cmd == "ota_update":
+        rel = store.get_firmware_release(body.version) if body.version else store.latest_firmware_release()
+        if not rel:
+            raise HTTPException(404, "No firmware release uploaded yet")
+        payload["version"] = rel["version"]
+        payload["sha256"] = rel["sha256"]
+        payload["size_bytes"] = rel["size_bytes"]
+        payload["path"] = f"/api/device/firmware/{rel['version']}.bin"
     sent = mqtt_bridge.publish_command(device_id, payload)
     # Also update cached live_state immediately so all connected browsers reflect page/LED/screen changes
     st = {}
@@ -833,9 +877,118 @@ def send_device_command(device_id: str, body: DeviceCommandRequest, user: str = 
         st["led_mode"] = body.mode
     elif body.cmd == "screen" and body.state is not None:
         st["screen_state"] = "active" if body.state == "wake" else body.state
+    elif body.cmd == "ble_start":
+        st["ble_active"] = True
+    elif body.cmd == "ble_stop":
+        st["ble_active"] = False
     store.update_device_status(device_id, st)
     store.add_log("server", f"cmd_{body.cmd}", f"Remote command '{body.cmd}' sent by '{user}': {json.dumps(payload)}", device_id=device_id)
     return {"ok": True, "sent": sent, "command": payload}
+
+
+@app.post("/api/devices/{device_id}/ble-ingest")
+async def ble_ingest(device_id: str, request: Request, user: str = Depends(auth.require_user)):
+    """Ingest live telemetry relayed from a browser connected to the ESP32 over Web Bluetooth."""
+    _device_or_404(device_id)
+    raw = await request.body()
+    if len(raw) > MAX_INGEST_BYTES:
+        raise HTTPException(413, "payload too large")
+    try:
+        payload: Any = json.loads(raw)
+    except json.JSONDecodeError:
+        raise HTTPException(400, "invalid JSON")
+    items = payload if isinstance(payload, list) else [payload]
+    if len(items) > MAX_BATCH:
+        raise HTTPException(413, f"batch larger than {MAX_BATCH}")
+
+    def work():
+        privacy = store.gps_privacy(device_id)
+        recs, rejected, warnings_total = [], [], 0
+        for i, item in enumerate(items):
+            try:
+                rec, warnings = normalize_telemetry(item, device_id, "ble", gps_privacy=privacy)
+                if warnings:
+                    warnings_total += 1
+                    store.log_rejected(device_id, "partial: " + "; ".join(warnings), item)
+                recs.append(rec)
+            except ValidationError as e:
+                rejected.append({"index": i, "error": str(e)})
+                store.log_rejected(device_id, str(e), item)
+        inserted = store.store_telemetry(recs) if recs else 0
+        return {
+            "accepted": len(recs),
+            "inserted": inserted,
+            "duplicates": len(recs) - inserted,
+            "rejected": len(rejected),
+            "errors": rejected[:10],
+            "with_warnings": warnings_total,
+        }
+
+    return await asyncio.to_thread(work)
+
+
+# ======================== OTA Firmware Releases ========================
+
+@app.get("/api/firmware/releases")
+def list_firmware(user: str = Depends(auth.require_user)):
+    return store.list_firmware_releases()
+
+
+@app.post("/api/firmware/releases")
+async def upload_firmware_release(request: Request, user: str = Depends(auth.require_user)):
+    content_type = (request.headers.get("content-type") or "").lower()
+    version = (request.headers.get("x-firmware-version") or "").strip()
+    notes = (request.headers.get("x-firmware-notes") or "").strip()
+
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(400, "multipart body must include a 'file' field")
+        version = str(form.get("version") or version or "").strip()
+        notes = str(form.get("notes") or notes or "").strip()
+        raw = await upload.read(config.MAX_FIRMWARE_BYTES + 1)
+    else:
+        chunks = bytearray()
+        async for chunk in request.stream():
+            if len(chunks) + len(chunk) > config.MAX_FIRMWARE_BYTES:
+                raise HTTPException(413, f"firmware larger than {config.MAX_FIRMWARE_BYTES} bytes")
+            chunks.extend(chunk)
+        raw = bytes(chunks)
+
+    if len(raw) > config.MAX_FIRMWARE_BYTES:
+        raise HTTPException(413, f"firmware larger than {config.MAX_FIRMWARE_BYTES} bytes")
+
+    try:
+        return await asyncio.to_thread(store.save_firmware_release, version, raw, notes, user)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/firmware/releases/{version}/download")
+def download_firmware_release(version: str, user: str = Depends(auth.require_user)):
+    rel = store.get_firmware_release(version)
+    if not rel:
+        raise HTTPException(404, "firmware release not found")
+    path = store.firmware_file_path(rel["filename"])
+    if not path.is_file():
+        raise HTTPException(404, "firmware binary missing on disk")
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=rel["filename"],
+        headers={
+            "X-Firmware-Version": rel["version"],
+            "X-Firmware-Sha256": rel["sha256"],
+        },
+    )
+
+
+@app.delete("/api/firmware/releases/{version}")
+def remove_firmware_release(version: str, user: str = Depends(auth.require_user)):
+    if not store.delete_firmware_release(version, user):
+        raise HTTPException(404, "firmware release not found")
+    return {"ok": True}
 
 
 @app.post("/api/devices/{device_id}/simulate")

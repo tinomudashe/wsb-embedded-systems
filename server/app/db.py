@@ -112,6 +112,17 @@ CREATE TABLE IF NOT EXISTS system_logs (
   detail      TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_system_logs_ts ON system_logs(ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS firmware_releases (
+  version      TEXT PRIMARY KEY,
+  filename     TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  notes        TEXT NOT NULL DEFAULT '',
+  uploaded_by  TEXT,
+  created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS ix_firmware_releases_created ON firmware_releases(created_at DESC);
 """
 
 MIGRATIONS = [
