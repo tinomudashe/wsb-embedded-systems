@@ -11,6 +11,21 @@ const METRIC_ITEMS = [
   { id: 'aqi', label: 'Air Quality Index (AQI)', icon: 'wind', keywords: 'aqi air quality gas voc pm' },
 ];
 
+function LiveUtcClock() {
+  const [clock, setClock] = useState(() => `${new Date().toISOString().slice(11, 19)} UTC`);
+  useEffect(() => {
+    const id = setInterval(() => {
+      setClock(`${new Date().toISOString().slice(11, 19)} UTC`);
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
+  return (
+    <span className="mono muted small topbar-clock">
+      <Icon name="clock" /> {clock}
+    </span>
+  );
+}
+
 export default function TopHeader({
   onNavigate,
   devices,
@@ -406,9 +421,7 @@ export default function TopHeader({
           <span>{liveStatus.text}</span>
         </span>
 
-        <span className="mono muted small topbar-clock">
-          <Icon name="clock" /> {utcClock}
-        </span>
+        <LiveUtcClock />
 
         <button type="button" className="btn" onClick={onLogout}>
           Sign out

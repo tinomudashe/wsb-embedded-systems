@@ -114,7 +114,6 @@ export default function App() {
 
   const [liveStatus, setLiveStatus] = useState({ mode: 'connecting', text: 'connecting…' });
   const [pulse, setPulse] = useState(false);
-  const [utcClock, setUtcClock] = useState('');
   const [toast, setToast] = useState(null);
   const [activeRoute, setActiveRoute] = useState(() =>
     typeof window !== 'undefined' ? normalizeRoute(window.location.pathname) : '/'
@@ -484,16 +483,6 @@ export default function App() {
     };
   }, [authState, loadDeviceDetail, loadRecent]);
 
-  // 1-second UTC clock
-  useEffect(() => {
-    const updateClock = () => {
-      setUtcClock(`${new Date().toISOString().slice(11, 19)} UTC`);
-    };
-    updateClock();
-    const id = setInterval(updateClock, 1000);
-    return () => clearInterval(id);
-  }, []);
-
   async function handleSaveConfig(payload) {
     const saved = await api(`/api/devices/${encodeURIComponent(deviceId)}/config`, {
       method: 'PUT',
@@ -796,7 +785,6 @@ export default function App() {
         logs={logs}
         liveStatus={liveStatus}
         pulse={pulse}
-        utcClock={utcClock}
         userLabel={profile?.full_name || user}
         rideCount={rideCount}
         logCount={logs.length}

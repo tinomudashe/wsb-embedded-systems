@@ -114,7 +114,7 @@ function createGlowSpriteTexture() {
 }
 
 /**
- * Paint the exact 320x240 CYD TFT UI onto a 640x480 (2x HiDPI) HTML5 Canvas.
+ * Paint the exact 320x240 CYD TFT UI onto a 1280x960 (4x Super-Sampled HiDPI) HTML5 Canvas.
  */
 function paintTftCanvas(
   ctx,
@@ -133,7 +133,9 @@ function paintTftCanvas(
   }
 ) {
   ctx.save();
-  ctx.scale(2, 2);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.scale(4, 4);
 
   if (screenState === 'off') {
     ctx.fillStyle = '#09090b';
@@ -633,7 +635,9 @@ export default function CydThreeView({
     boardGroup.add(pcbMesh);
 
     // Back-side PCB silkscreen & diagonal copper trace plane
+    const maxAniso = renderer.capabilities.getMaxAnisotropy() || 8;
     const backPcbTex = createBackPcbTexture();
+    backPcbTex.anisotropy = maxAniso;
     const backPlaneGeo = new THREE.PlaneGeometry(8.3, 4.75);
     backPlaneGeo.rotateY(Math.PI); // face -Z (back of the board)
     const backPlaneMat = new THREE.MeshStandardMaterial({
@@ -692,14 +696,16 @@ export default function CydThreeView({
     boardGroup.add(ribbonMesh);
 
     const offscreen = document.createElement('canvas');
-    offscreen.width = 640;
-    offscreen.height = 480;
+    offscreen.width = 1280;
+    offscreen.height = 960;
     screenCanvasRef.current = offscreen;
 
     const screenTex = new THREE.CanvasTexture(offscreen);
     screenTex.colorSpace = THREE.SRGBColorSpace;
-    screenTex.minFilter = THREE.LinearFilter;
+    screenTex.generateMipmaps = true;
+    screenTex.minFilter = THREE.LinearMipmapLinearFilter;
     screenTex.magFilter = THREE.LinearFilter;
+    screenTex.anisotropy = maxAniso;
     screenTexRef.current = screenTex;
 
     const screenMesh = new THREE.Mesh(

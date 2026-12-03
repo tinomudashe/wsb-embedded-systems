@@ -32,7 +32,6 @@ constexpr uint16_t COL_TEXT = 0x0000;         // #000000 black primary text
 constexpr uint16_t COL_MUTED = 0x52AA;        // #52525B dark grey labels
 constexpr uint16_t COL_WHITE = 0xFFFF;        // #FFFFFF white
 constexpr uint16_t COL_BLUE = 0x033F;         // #0066FF solid Merito Blue
-constexpr uint16_t COL_BLUE_DARK = 0x0255;    // deeper Merito Blue for inactive bars
 
 constexpr int TOP_BAR_H = 24;
 constexpr int NAV_BAR_Y = 212;
@@ -44,22 +43,54 @@ constexpr int TOAST_Y = 28;
 constexpr int TOAST_W = 288;
 constexpr int TOAST_H = 26;
 
+constexpr int BAND_MAX_W = 284;
+constexpr int BAND_MAX_H = 44;
+
 constexpr float CONSENT_OFFSET_RADIUS_M = 500.0f;
 
 TFT_eSPI s_tft;
 TFT_eSprite s_statusSpr(&s_tft);
 TFT_eSprite s_toastSpr(&s_tft);
+TFT_eSprite s_bandSpr(&s_tft);  // Reusable RAM double-buffer for tear-free text updates
 XPT2046_Touchscreen s_touch(PIN_TOUCH_CS, PIN_TOUCH_IRQ);
 
 const uint8_t* s_activeTftFont = nullptr;
+const uint8_t* s_activeBandFont = nullptr;
 
 void setTftRoboto(const uint8_t* fontArr) {
   if (s_activeTftFont == fontArr) return;
   s_tft.unloadFont();
-  if (fontArr != nullptr) {
-    s_tft.loadFont(fontArr);
-  }
+  if (fontArr != nullptr) s_tft.loadFont(fontArr);
   s_activeTftFont = fontArr;
+}
+
+void setBandRoboto(const uint8_t* fontArr) {
+  if (s_activeBandFont == fontArr) return;
+  s_bandSpr.unloadFont();
+  if (fontArr != nullptr) s_bandSpr.loadFont(fontArr);
+  s_activeBandFont = fontArr;
+}
+
+// Draws one flicker-free single-line text region via RAM sprite burst push.
+void pushBandLine(int x,
+                  int y,
+                  int w,
+                  int h,
+                  const uint8_t* fontArr,
+                  const char* text,
+                  uint16_t fg,
+                  uint16_t bg = COL_CARD,
+                  uint8_t datum = ML_DATUM) {
+  w = constrain(w, 4, BAND_MAX_W);
+  h = constrain(h, 4, BAND_MAX_H);
+  setBandRoboto(fontArr);
+  s_bandSpr.fillRect(0, 0, w, h, bg);
+  s_bandSpr.setTextDatum(datum);
+  s_bandSpr.setTextColor(fg, bg, true);
+  int tx = (datum == MC_DATUM || datum == TC_DATUM) ? (w / 2) : 0;
+  int ty = (datum == ML_DATUM || datum == MC_DATUM) ? (h / 2) : 0;
+  s_bandSpr.drawString(text, tx, ty);
+  s_bandSpr.pushSprite(x, y, 0, 0, w, h);
 }
 
 std::atomic<uint8_t> s_page{PAGE_ENV};
@@ -73,7 +104,7 @@ uint32_t s_lastUiUpdateMs = 0;
 bool s_touchWasDown = false;
 uint32_t s_lastTouchActionMs = 0;
 
-// Boot splash state (procedural single active step)
+// Boot splash state
 int s_splashStepCount = 0;
 
 // Procedural sub-step state per page
@@ -84,22 +115,29 @@ bool s_gpsShowCoords = false;  // false = status + ride action, true = detailed 
 uint8_t s_linkStep = 0;        // 0 = method menu, 1 = phone QR, 2 = Wi-Fi AP QR, 3 = Bluetooth
 bool s_sysShowDiag = false;    // false = clean summary, true = technical diagnostics
 
-// Redraw caches to keep updates crisp and flicker-free
-char s_lastHeroVal[32] = "";
-char s_lastHeroSub[48] = "";
+// Strict dirty caches — zero SPI writes when state is unchanged
+char s_lastStatusSig[80] = "";
+char s_lastPageSig[256] = "";
 char s_lastQrPayload[196] = "";
 bool s_consentDrawn = false;
 uint8_t s_lastConsentStepDrawn = 255;
 bool s_otaOverlayWasActive = false;
+int s_lastOtaPct = -1;
+char s_lastOtaStage[36] = "";
 bool s_passkeyOverlayWasActive = false;
 uint32_t s_lastPasskeyPin = 0;
 bool s_lastGpsRecState = false;
+bool s_lastBleActiveBtn = false;
 
 // Thread-safe onboard toast state
 SemaphoreHandle_t s_toastMutex = nullptr;
 char s_toastMsg[64] = "";
 uint32_t s_toastUntilMs = 0;
 bool s_toastWasVisible = false;
+
+void invalidatePageCache() {
+  s_lastPageSig[0] = '\0';
+}
 
 const char* aqiLabelText(bool valid, int16_t aqi) {
   if (!valid) return "NO AQI";
@@ -122,25 +160,26 @@ void drawCardFrame(int x, int y, int w, int h, bool blueTop = true, int barH = 4
 void drawSolidButton(int x, int y, int w, int h, const char* label, bool primary = true) {
   if (primary) {
     s_tft.fillRoundRect(x, y, w, h, 4, COL_BLUE);
-    setTftRoboto(ROBOTO_14);
+    setTftRoboto(ROBOTO_16);
     s_tft.setTextDatum(MC_DATUM);
     s_tft.setTextColor(COL_WHITE, COL_BLUE, true);
-    s_tft.drawString(label, x + (w / 2), y + (h / 2) + 1);
+    s_tft.drawString(label, x + (w / 2), y + (h / 2));
   } else {
     s_tft.fillRoundRect(x, y, w, h, 4, COL_SURFACE_ALT);
     s_tft.drawRoundRect(x, y, w, h, 4, COL_BORDER);
-    setTftRoboto(ROBOTO_14);
+    setTftRoboto(ROBOTO_16);
     s_tft.setTextDatum(MC_DATUM);
     s_tft.setTextColor(COL_TEXT, COL_SURFACE_ALT, true);
-    s_tft.drawString(label, x + (w / 2), y + (h / 2) + 1);
+    s_tft.drawString(label, x + (w / 2), y + (h / 2));
   }
 }
 
 void drawStepPill(int x, int y, const char* text) {
-  int w = strlen(text) * 7 + 16;
-  s_tft.fillRoundRect(x, y, w, 18, 3, COL_SURFACE_ALT);
-  s_tft.drawRoundRect(x, y, w, 18, 3, COL_BORDER);
-  setTftRoboto(ROBOTO_11);
+  setTftRoboto(ROBOTO_13);
+  int tw = s_tft.textWidth(text);
+  int w = max(64, tw + 16);
+  s_tft.fillRoundRect(x, y, w, 20, 3, COL_SURFACE_ALT);
+  s_tft.drawRoundRect(x, y, w, 20, 3, COL_BORDER);
   s_tft.setTextDatum(MC_DATUM);
   s_tft.setTextColor(COL_BLUE, COL_SURFACE_ALT, true);
   s_tft.drawString(text, x + w / 2, y + 10);
@@ -151,7 +190,7 @@ void drawBottomNav(UiPage activePage) {
   s_tft.fillRect(0, NAV_BAR_Y, SCREEN_W, NAV_BAR_H, COL_WHITE);
   s_tft.drawFastHLine(0, NAV_BAR_Y, SCREEN_W, COL_BORDER);
 
-  setTftRoboto(ROBOTO_14);
+  setTftRoboto(ROBOTO_16);
   for (int i = 0; i < PAGE_COUNT; ++i) {
     int x0 = i * 80;
     bool sel = (i == static_cast<int>(activePage));
@@ -162,20 +201,14 @@ void drawBottomNav(UiPage activePage) {
       s_tft.setTextColor(COL_TEXT, COL_WHITE, true);
     }
     s_tft.setTextDatum(MC_DATUM);
-    s_tft.drawString(kLabels[i], x0 + 40, NAV_BAR_Y + (NAV_BAR_H / 2) + 1);
+    s_tft.drawString(kLabels[i], x0 + 40, NAV_BAR_Y + (NAV_BAR_H / 2));
   }
 }
 
-void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedCount) {
-  s_statusSpr.fillSprite(COL_BLUE);
-
-  // Brand pill
-  s_statusSpr.fillRoundRect(4, 3, 56, 18, 3, COL_WHITE);
-  s_statusSpr.setTextDatum(MC_DATUM);
-  s_statusSpr.setTextColor(COL_BLUE, COL_WHITE);
-  s_statusSpr.drawString("MERITO", 32, 13);
-
-  // Link status pill
+void drawStatusBar(const GpsReading& gps,
+                   const NetStatus& net,
+                   size_t bufferedCount,
+                   bool force) {
   BleStatus ble = bleGetStatus();
   const char* linkTxt = net.apActive ? "AP SETUP"
                       : net.mqttConnected ? "MQTT OK"
@@ -183,15 +216,8 @@ void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedC
                       : ble.connected ? "BLE OK"
                       : ble.advertising ? "BLE PAIR"
                                         : "OFFLINE";
-  s_statusSpr.setTextDatum(ML_DATUM);
-  s_statusSpr.setTextColor(COL_WHITE, COL_BLUE);
-  s_statusSpr.drawString(linkTxt, 68, 13);
-
-  // GPS concise indicator
   const char* gpsTxt = gps.fix ? "GPS" : (gps.hasData ? "WAIT" : "NOGPS");
-  s_statusSpr.drawString(gpsTxt, 152, 13);
 
-  // UTC clock
   char timeBuf[12] = "--:--";
   int64_t epochMs = 0;
   bool haveTime = netGetNtpEpochMs(epochMs);
@@ -205,9 +231,7 @@ void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedC
     gmtime_r(&sec, &tmUtc);
     snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", tmUtc.tm_hour, tmUtc.tm_min);
   }
-  s_statusSpr.drawString(timeBuf, 206, 13);
 
-  // Queue / Active REC badge
   char bufTxt[12];
   if (sdlogIsActive()) {
     uint32_t rows = sdlogRecordedRows();
@@ -215,10 +239,31 @@ void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedC
   } else {
     snprintf(bufTxt, sizeof(bufTxt), "Q:%u", static_cast<unsigned>(bufferedCount));
   }
-  s_statusSpr.fillRoundRect(264, 3, 52, 18, 3, COL_WHITE);
+
+  char sig[80];
+  snprintf(sig, sizeof(sig), "%s|%s|%s|%s", linkTxt, gpsTxt, timeBuf, bufTxt);
+  if (!force && strcmp(sig, s_lastStatusSig) == 0) {
+    return;  // Unchanged -> zero SPI traffic
+  }
+  snprintf(s_lastStatusSig, sizeof(s_lastStatusSig), "%s", sig);
+
+  s_statusSpr.fillSprite(COL_BLUE);
+
+  s_statusSpr.fillRoundRect(4, 3, 62, 18, 3, COL_WHITE);
   s_statusSpr.setTextDatum(MC_DATUM);
   s_statusSpr.setTextColor(COL_BLUE, COL_WHITE);
-  s_statusSpr.drawString(bufTxt, 290, 13);
+  s_statusSpr.drawString("MERITO", 35, 12);
+
+  s_statusSpr.setTextDatum(ML_DATUM);
+  s_statusSpr.setTextColor(COL_WHITE, COL_BLUE);
+  s_statusSpr.drawString(linkTxt, 72, 12);
+  s_statusSpr.drawString(gpsTxt, 152, 12);
+  s_statusSpr.drawString(timeBuf, 206, 12);
+
+  s_statusSpr.fillRoundRect(262, 3, 54, 18, 3, COL_WHITE);
+  s_statusSpr.setTextDatum(MC_DATUM);
+  s_statusSpr.setTextColor(COL_BLUE, COL_WHITE);
+  s_statusSpr.drawString(bufTxt, 289, 12);
 
   s_statusSpr.pushSprite(0, 0);
 }
@@ -228,7 +273,7 @@ void drawToastBanner(const char* msg) {
   s_toastSpr.fillRoundRect(0, 0, TOAST_W, TOAST_H, 5, COL_BLUE);
   s_toastSpr.setTextDatum(MC_DATUM);
   s_toastSpr.setTextColor(COL_WHITE, COL_BLUE);
-  s_toastSpr.drawString(msg, TOAST_W / 2, (TOAST_H / 2) + 1);
+  s_toastSpr.drawString(msg, TOAST_W / 2, TOAST_H / 2);
   s_toastSpr.pushSprite(TOAST_X, TOAST_Y);
 }
 
@@ -262,39 +307,38 @@ void drawQrMatrix(const char* payload) {
 
 void drawOtaOverlay(const OtaStatus& ota, bool full) {
   if (full) {
+    s_lastOtaPct = -1;
+    s_lastOtaStage[0] = '\0';
     s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
     drawCardFrame(8, 30, 304, 174, true, 4);
-  }
-  drawStepPill(18, 40, "WIRELESS UPDATE");
+    drawStepPill(18, 40, "WIRELESS UPDATE");
 
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextDatum(TL_DATUM);
-  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-  char title[48];
-  snprintf(title, sizeof(title), "Installing v%s", ota.version[0] ? ota.version : "OTA");
-  s_tft.fillRect(18, 64, 280, 24, COL_CARD);
-  s_tft.drawString(title, 18, 64);
-
-  setTftRoboto(ROBOTO_14);
-  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-  s_tft.fillRect(18, 90, 280, 20, COL_CARD);
-  s_tft.drawString(ota.stage[0] ? ota.stage : "Transferring...", 18, 90);
-
-  constexpr int barX = 18, barY = 118, barW = 284, barH = 16;
-  s_tft.drawRoundRect(barX, barY, barW, barH, 4, COL_BORDER);
-  int innerW = ((barW - 4) * constrain(static_cast<int>(ota.pct), 0, 100)) / 100;
-  if (innerW > 0) s_tft.fillRect(barX + 2, barY + 2, innerW, barH - 4, COL_BLUE);
-  if (innerW < (barW - 4)) {
-    s_tft.fillRect(barX + 2 + innerW, barY + 2, (barW - 4) - innerW, barH - 4, COL_SURFACE_ALT);
+    char title[48];
+    snprintf(title, sizeof(title), "Installing v%s", ota.version[0] ? ota.version : "OTA");
+    pushBandLine(18, 64, 280, 26, ROBOTO_20_BOLD, title, COL_TEXT);
   }
 
-  char pctBuf[16];
-  snprintf(pctBuf, sizeof(pctBuf), "%u%%", static_cast<unsigned>(ota.pct));
-  s_tft.fillRect(110, 142, 100, 34, COL_CARD);
-  setTftRoboto(ROBOTO_28_BOLD);
-  s_tft.setTextDatum(TC_DATUM);
-  s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-  s_tft.drawString(pctBuf, 160, 144);
+  const char* stg = ota.stage[0] ? ota.stage : "Transferring...";
+  if (strcmp(stg, s_lastOtaStage) != 0) {
+    snprintf(s_lastOtaStage, sizeof(s_lastOtaStage), "%s", stg);
+    pushBandLine(18, 92, 280, 22, ROBOTO_16, stg, COL_MUTED);
+  }
+
+  int pct = constrain(static_cast<int>(ota.pct), 0, 100);
+  if (pct != s_lastOtaPct) {
+    s_lastOtaPct = pct;
+    constexpr int barX = 18, barY = 120, barW = 284, barH = 16;
+    s_tft.drawRoundRect(barX, barY, barW, barH, 4, COL_BORDER);
+    int innerW = ((barW - 4) * pct) / 100;
+    if (innerW > 0) s_tft.fillRect(barX + 2, barY + 2, innerW, barH - 4, COL_BLUE);
+    if (innerW < (barW - 4)) {
+      s_tft.fillRect(barX + 2 + innerW, barY + 2, (barW - 4) - innerW, barH - 4, COL_SURFACE_ALT);
+    }
+
+    char pctBuf[16];
+    snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+    pushBandLine(100, 144, 120, 42, ROBOTO_32_BOLD, pctBuf, COL_BLUE, COL_CARD, MC_DATUM);
+  }
 }
 
 void drawBlePasskeyOverlay(uint32_t passkey) {
@@ -302,21 +346,13 @@ void drawBlePasskeyOverlay(uint32_t passkey) {
   drawCardFrame(8, 30, 304, 174, true, 4);
   drawStepPill(18, 40, "BLUETOOTH SECURITY");
 
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextDatum(TC_DATUM);
-  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-  s_tft.drawString("Enter Pairing Code", 160, 66);
+  pushBandLine(18, 64, 284, 26, ROBOTO_20_BOLD, "Enter Pairing Code", COL_TEXT, COL_CARD, MC_DATUM);
 
   char pinBuf[16];
   snprintf(pinBuf, sizeof(pinBuf), "%06lu", static_cast<unsigned long>(passkey));
-  setTftRoboto(ROBOTO_28_BOLD);
-  s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-  s_tft.drawString(pinBuf, 160, 102);
+  pushBandLine(18, 96, 284, 44, ROBOTO_32_BOLD, pinBuf, COL_BLUE, COL_CARD, MC_DATUM);
 
-  setTftRoboto(ROBOTO_14);
-  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-  s_tft.drawString("Confirm this 6-digit PIN in Chrome", 160, 152);
-  s_tft.drawString("to unlock telemetry & settings.", 160, 172);
+  pushBandLine(18, 148, 284, 22, ROBOTO_16, "Confirm PIN in browser prompt", COL_MUTED, COL_CARD, MC_DATUM);
 }
 
 // ---------------- Procedural 2-Step GPS Consent Wizard ----------------
@@ -327,31 +363,19 @@ void drawConsentWizard() {
 
   if (s_consentStep == 0) {
     drawStepPill(18, 40, "STEP 1 OF 2 · PRIVACY");
-    setTftRoboto(ROBOTO_18_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString("Allow GPS tracking?", 18, 68);
-
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    s_tft.drawString("Location is off until you approve.", 18, 98);
-    s_tft.drawString("Air & climate sensors work either way.", 18, 118);
+    pushBandLine(18, 68, 284, 26, ROBOTO_20_BOLD, "Allow GPS tracking?", COL_TEXT);
+    pushBandLine(18, 98, 284, 22, ROBOTO_16, "Location stays off until approved.", COL_MUTED);
+    pushBandLine(18, 120, 284, 22, ROBOTO_16, "Climate sensors work either way.", COL_MUTED);
 
     drawSolidButton(18, 154, 136, 36, "Allow GPS", true);
     drawSolidButton(166, 154, 136, 36, "Sensors Only", false);
   } else {
     drawStepPill(18, 40, "STEP 2 OF 2 · PRECISION");
-    drawSolidButton(242, 38, 60, 22, "< Back", false);
+    drawSolidButton(238, 38, 64, 24, "< Back", false);
 
-    setTftRoboto(ROBOTO_18_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString("Choose GPS accuracy", 18, 68);
-
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    s_tft.drawString("Exact stores true position; Offset", 18, 98);
-    s_tft.drawString("shifts coordinates ~500 m for privacy.", 18, 118);
+    pushBandLine(18, 68, 284, 26, ROBOTO_20_BOLD, "Choose GPS accuracy", COL_TEXT);
+    pushBandLine(18, 98, 284, 22, ROBOTO_16, "Exact stores true coordinates;", COL_MUTED);
+    pushBandLine(18, 120, 284, 22, ROBOTO_16, "Offset shifts ~500 m for privacy.", COL_MUTED);
 
     drawSolidButton(18, 154, 136, 36, "Exact GPS", true);
     drawSolidButton(166, 154, 136, 36, "Offset ~500m", false);
@@ -362,7 +386,7 @@ void drawConsentWizard() {
 }
 
 bool handleConsentTouch(int x, int y) {
-  if (s_consentStep == 1 && x >= 238 && x <= 306 && y >= 34 && y <= 64) {
+  if (s_consentStep == 1 && x >= 234 && x <= 306 && y >= 34 && y <= 66) {
     s_consentStep = 0;
     s_consentDrawn = false;
     s_lastUiUpdateMs = 0;
@@ -399,6 +423,7 @@ bool handleConsentTouch(int x, int y) {
 
   s_consentStep = 0;
   s_consentDrawn = false;
+  invalidatePageCache();
   netRequestGpsConsentSync();
   netRequestStatusPublish();
   s_needFullPageRedraw.store(true);
@@ -411,12 +436,13 @@ bool handleConsentTouch(int x, int y) {
 void drawEnvPage(const EnvReading& env, bool fullRedraw) {
   if (s_envGridMode) {
     if (fullRedraw) {
+      invalidatePageCache();
       drawCardFrame(6, 28, 151, 84, true, 4);
       drawCardFrame(163, 28, 151, 84, true, 4);
       drawCardFrame(6, 118, 151, 86, true, 4);
       drawCardFrame(163, 118, 151, 86, true, 4);
 
-      setTftRoboto(ROBOTO_11);
+      setTftRoboto(ROBOTO_13);
       s_tft.setTextDatum(TL_DATUM);
       s_tft.setTextColor(COL_MUTED, COL_CARD, true);
       s_tft.drawString("TEMPERATURE", 14, 38);
@@ -425,60 +451,45 @@ void drawEnvPage(const EnvReading& env, bool fullRedraw) {
       s_tft.drawString("AIR QUALITY", 171, 128);
     }
 
-    char buf[28];
-    setTftRoboto(ROBOTO_18_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-
-    s_tft.fillRect(14, 58, 134, 28, COL_CARD);
-    snprintf(buf, sizeof(buf), env.tempValid ? "%.1f °C" : "--.- °C", env.tempC);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString(buf, 14, 60);
-
-    s_tft.fillRect(171, 58, 134, 28, COL_CARD);
-    snprintf(buf, sizeof(buf), env.humValid ? "%.1f %%" : "--.- %%", env.humidity);
-    s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-    s_tft.drawString(buf, 171, 60);
-
-    s_tft.fillRect(14, 148, 134, 28, COL_CARD);
-    snprintf(buf, sizeof(buf), env.presValid ? "%.1f hPa" : "---- hPa", env.pressureHpa);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString(buf, 14, 150);
-
-    s_tft.fillRect(171, 148, 134, 28, COL_CARD);
+    char tBuf[24], hBuf[24], pBuf[24], aBuf[24];
+    snprintf(tBuf, sizeof(tBuf), env.tempValid ? "%.1f °C" : "--.- °C", env.tempC);
+    snprintf(hBuf, sizeof(hBuf), env.humValid ? "%.1f %%" : "--.- %%", env.humidity);
+    snprintf(pBuf, sizeof(pBuf), env.presValid ? "%.1f hPa" : "---- hPa", env.pressureHpa);
     if (env.aqiValid) {
-      snprintf(buf, sizeof(buf), "%d · %s", env.aqi, aqiLabelText(true, env.aqi));
+      snprintf(aBuf, sizeof(aBuf), "%d AQI", env.aqi);
     } else {
-      snprintf(buf, sizeof(buf), "-- AQI");
+      snprintf(aBuf, sizeof(aBuf), "-- AQI");
     }
-    s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-    s_tft.drawString(buf, 171, 150);
 
-    if (fullRedraw) {
-      setTftRoboto(ROBOTO_11);
-      s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-      s_tft.drawString("Tap any card for step view", 14, 184);
-    }
+    char sig[128];
+    snprintf(sig, sizeof(sig), "GRID|%s|%s|%s|%s", tBuf, hBuf, pBuf, aBuf);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(14, 62, 136, 30, ROBOTO_20_BOLD, tBuf, COL_TEXT);
+    pushBandLine(171, 62, 136, 30, ROBOTO_20_BOLD, hBuf, COL_BLUE);
+    pushBandLine(14, 152, 136, 30, ROBOTO_20_BOLD, pBuf, COL_TEXT);
+    pushBandLine(171, 152, 136, 30, ROBOTO_20_BOLD, aBuf, COL_BLUE);
     return;
   }
 
   if (fullRedraw) {
-    s_lastHeroVal[0] = '\0';
-    s_lastHeroSub[0] = '\0';
+    invalidatePageCache();
     drawCardFrame(8, 28, 304, 176, true, 4);
 
-    char stepTag[28];
+    char stepTag[32];
     static const char* kNames[4] = {"TEMPERATURE", "HUMIDITY", "PRESSURE", "AIR QUALITY"};
     snprintf(stepTag, sizeof(stepTag), "%u / 4 · %s", static_cast<unsigned>(s_envMetricStep + 1),
              kNames[s_envMetricStep % 4]);
     drawStepPill(18, 38, stepTag);
 
-    drawSolidButton(18, 166, 78, 30, "< Prev", false);
-    drawSolidButton(106, 166, 108, 30, "All 4 Grid", false);
-    drawSolidButton(224, 166, 78, 30, "Next >", true);
+    drawSolidButton(18, 164, 78, 32, "< Prev", false);
+    drawSolidButton(106, 164, 108, 32, "All 4 Grid", false);
+    drawSolidButton(224, 164, 78, 32, "Next >", true);
   }
 
   char valBuf[32] = "";
-  char subBuf[48] = "";
+  char subBuf[56] = "";
 
   switch (s_envMetricStep % 4) {
     case 0:
@@ -491,45 +502,35 @@ void drawEnvPage(const EnvReading& env, bool fullRedraw) {
       snprintf(subBuf, sizeof(subBuf), "%s",
                env.humValid ? (env.humidity >= 35.0f && env.humidity <= 60.0f
                                    ? "Comfort zone (35-60%)"
-                                   : "Outside ideal 35-60% range")
-                            : "Waiting for humidity reading");
+                                   : "Outside 35-60% range")
+                            : "Waiting for humidity sensor");
       break;
     case 2:
       snprintf(valBuf, sizeof(valBuf), env.presValid ? "%.1f hPa" : "----.- hPa", env.pressureHpa);
       if (env.baroAltValid) {
-        snprintf(subBuf, sizeof(subBuf), "Est. Barometric Altitude: %.0f m", env.baroAltM);
+        snprintf(subBuf, sizeof(subBuf), "Barometric altitude: %.0f m", env.baroAltM);
       } else {
-        snprintf(subBuf, sizeof(subBuf), "Barometric station pressure");
+        snprintf(subBuf, sizeof(subBuf), "Station atmospheric pressure");
       }
       break;
     default:
       if (env.aqiValid) {
         snprintf(valBuf, sizeof(valBuf), "%d AQI", env.aqi);
-        snprintf(subBuf, sizeof(subBuf), "Air Quality Rating: %s", aqiLabelText(true, env.aqi));
+        snprintf(subBuf, sizeof(subBuf), "Rating: %s", aqiLabelText(true, env.aqi));
       } else {
         snprintf(valBuf, sizeof(valBuf), "-- AQI");
-        snprintf(subBuf, sizeof(subBuf), "Warming up IAQ estimation...");
+        snprintf(subBuf, sizeof(subBuf), "Estimating indoor air quality...");
       }
       break;
   }
 
-  if (strcmp(valBuf, s_lastHeroVal) != 0) {
-    snprintf(s_lastHeroVal, sizeof(s_lastHeroVal), "%s", valBuf);
-    s_tft.fillRect(18, 70, 284, 44, COL_CARD);
-    setTftRoboto(ROBOTO_28_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString(valBuf, 18, 76);
-  }
+  char sig[128];
+  snprintf(sig, sizeof(sig), "HERO|%u|%s|%s", static_cast<unsigned>(s_envMetricStep), valBuf, subBuf);
+  if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+  snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
 
-  if (strcmp(subBuf, s_lastHeroSub) != 0) {
-    snprintf(s_lastHeroSub, sizeof(s_lastHeroSub), "%s", subBuf);
-    s_tft.fillRect(18, 122, 284, 28, COL_CARD);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    s_tft.drawString(subBuf, 18, 126);
-  }
+  pushBandLine(18, 70, 280, 44, ROBOTO_32_BOLD, valBuf, COL_TEXT);
+  pushBandLine(18, 122, 280, 26, ROBOTO_16, subBuf, COL_MUTED);
 }
 
 // ---------------- Page 1: GPS & Procedural Ride Recorder ----------------
@@ -543,6 +544,7 @@ void drawGpsPage(const GpsReading& gps, const DeviceConfig& cfg, bool fullRedraw
 
   if (rec) {
     if (fullRedraw) {
+      invalidatePageCache();
       s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
       drawCardFrame(8, 28, 304, 176, true, 4);
       drawStepPill(18, 38, "ACTIVE RIDE RECORDING");
@@ -553,101 +555,91 @@ void drawGpsPage(const GpsReading& gps, const DeviceConfig& cfg, bool fullRedraw
     char timerBuf[32];
     snprintf(timerBuf, sizeof(timerBuf), "%02lu:%02lu",
              static_cast<unsigned long>(sec / 60), static_cast<unsigned long>(sec % 60));
-    s_tft.fillRect(18, 68, 180, 42, COL_CARD);
-    setTftRoboto(ROBOTO_28_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-    s_tft.drawString(timerBuf, 18, 72);
 
     char metaBuf[56];
-    snprintf(metaBuf, sizeof(metaBuf), "%lu samples · %s storage",
+    snprintf(metaBuf, sizeof(metaBuf), "%lu samples · %s",
              static_cast<unsigned long>(sdlogRecordedRows()),
              strcmp(sdlogStorageName(), "sd") == 0 ? "microSD" : "Flash");
-    s_tft.fillRect(18, 120, 284, 26, COL_CARD);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString(metaBuf, 18, 124);
+
+    char sig[128];
+    snprintf(sig, sizeof(sig), "REC|%s|%s", timerBuf, metaBuf);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(18, 68, 220, 44, ROBOTO_32_BOLD, timerBuf, COL_BLUE);
+    pushBandLine(18, 120, 280, 26, ROBOTO_16, metaBuf, COL_TEXT);
     return;
   }
 
   if (s_gpsShowCoords) {
     if (fullRedraw) {
+      invalidatePageCache();
       drawCardFrame(8, 28, 304, 176, true, 4);
       drawStepPill(18, 38, "GPS COORDINATES");
       drawSolidButton(236, 36, 66, 24, "< Back", false);
     }
 
-    char buf[52];
-    s_tft.fillRect(18, 68, 284, 126, COL_CARD);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextDatum(TL_DATUM);
-
+    char l1[52] = "", l2[52] = "", l3[52] = "";
     if (cfg.gps_consent != GPS_CONSENT_ACCEPTED) {
-      s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-      s_tft.drawString("GPS tracking is disabled by your", 18, 82);
-      s_tft.drawString("privacy preference.", 18, 104);
-      return;
+      snprintf(l1, sizeof(l1), "GPS disabled by privacy setting.");
+      snprintf(l2, sizeof(l2), "Enable in dashboard Step 2.");
+    } else if (gps.fix && gps.latLonValid) {
+      snprintf(l1, sizeof(l1), "Lat %.4f   Lon %.4f", gps.lat, gps.lon);
+      snprintf(l2, sizeof(l2), "Alt %.0fm   Spd %.1f km/h",
+               gps.altValid ? gps.altM : 0.0f, gps.speedValid ? gps.speedKmh : 0.0f);
+      snprintf(l3, sizeof(l3), "Sats %u · HDOP %.1f%s",
+               gps.sats, gps.hdopValid ? gps.hdop : 0.0f,
+               cfg.gps_offset_enabled ? " · Offset" : "");
+    } else {
+      snprintf(l1, sizeof(l1), "Searching sky (%u satellites)...", gps.sats);
     }
 
-    if (gps.fix && gps.latLonValid) {
-      s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-      snprintf(buf, sizeof(buf), "Lat: %.5f    Lon: %.5f", gps.lat, gps.lon);
-      s_tft.drawString(buf, 18, 72);
-      snprintf(buf, sizeof(buf), "Alt: %.1f m    Speed: %.1f km/h",
-               gps.altValid ? gps.altM : 0.0f, gps.speedValid ? gps.speedKmh : 0.0f);
-      s_tft.drawString(buf, 18, 98);
-      snprintf(buf, sizeof(buf), "Satellites: %u    HDOP: %.1f",
-               gps.sats, gps.hdopValid ? gps.hdop : 0.0f);
-      s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-      s_tft.drawString(buf, 18, 124);
-      if (cfg.gps_offset_enabled) {
-        s_tft.setTextColor(COL_BLUE, COL_CARD, true);
-        s_tft.drawString("Privacy offset applied on transmit", 18, 152);
-      }
-    } else {
-      s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-      snprintf(buf, sizeof(buf), "Searching sky... (%u satellites)", gps.sats);
-      s_tft.drawString(buf, 18, 88);
-    }
+    char sig[192];
+    snprintf(sig, sizeof(sig), "GCOORD|%s|%s|%s", l1, l2, l3);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(18, 74, 280, 26, ROBOTO_16, l1, COL_TEXT);
+    pushBandLine(18, 106, 280, 26, ROBOTO_16, l2, COL_TEXT);
+    pushBandLine(18, 138, 280, 26, ROBOTO_16, l3, COL_MUTED);
     return;
   }
 
   if (fullRedraw) {
+    invalidatePageCache();
     drawCardFrame(8, 28, 304, 176, true, 4);
     drawStepPill(18, 38, "LOCATION & RECORDER");
     drawSolidButton(18, 164, 182, 32, "Start Ride REC", true);
     drawSolidButton(208, 164, 94, 32, "Coords >", false);
   }
 
-  s_tft.fillRect(18, 68, 284, 84, COL_CARD);
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextDatum(TL_DATUM);
-
+  char h1[48] = "", s1[52] = "", s2[52] = "";
+  uint16_t hCol = COL_TEXT;
   if (cfg.gps_consent != GPS_CONSENT_ACCEPTED) {
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-    s_tft.drawString("Sensors-Only Mode", 18, 74);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    s_tft.drawString("GPS coordinates are not recorded.", 18, 104);
-    s_tft.drawString("Change anytime in dashboard Privacy.", 18, 124);
+    snprintf(h1, sizeof(h1), "Sensors-Only Mode");
+    snprintf(s1, sizeof(s1), "GPS coordinates are not stored.");
+    snprintf(s2, sizeof(s2), "Queued rides: %u", static_cast<unsigned>(sdlogPendingCount()));
   } else {
-    s_tft.setTextColor(gps.fix ? COL_BLUE : COL_TEXT, COL_CARD, true);
-    s_tft.drawString(gps.fix ? "GPS Position Ready" : "Acquiring Satellites...", 18, 74);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    char info[56];
-    snprintf(info, sizeof(info), "%u sats · %s",
+    hCol = gps.fix ? COL_BLUE : COL_TEXT;
+    snprintf(h1, sizeof(h1), "%s", gps.fix ? "GPS Position Ready" : "Acquiring Satellites...");
+    snprintf(s1, sizeof(s1), "%u sats · %s",
              gps.sats, cfg.gps_offset_enabled ? "Privacy offset ON" : "Exact mode");
-    s_tft.drawString(info, 18, 104);
-    snprintf(info, sizeof(info), "Queued rides: %u", static_cast<unsigned>(sdlogPendingCount()));
-    s_tft.drawString(info, 18, 124);
+    snprintf(s2, sizeof(s2), "Queued rides: %u", static_cast<unsigned>(sdlogPendingCount()));
   }
+
+  char sig[192];
+  snprintf(sig, sizeof(sig), "GSUM|%s|%s|%s", h1, s1, s2);
+  if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+  snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+  pushBandLine(18, 70, 280, 28, ROBOTO_20_BOLD, h1, hCol);
+  pushBandLine(18, 102, 280, 24, ROBOTO_16, s1, COL_MUTED);
+  pushBandLine(18, 128, 280, 24, ROBOTO_16, s2, COL_MUTED);
 }
 
 // ---------------- Page 2: LINK (Procedural Connection Chooser) ----------------
 
 void drawLinkPage(const NetStatus& net, bool fullRedraw) {
-  // Auto-jump to Wi-Fi AP QR if AP mode was explicitly started
   if (net.apActive && s_linkStep == 0) {
     s_linkStep = 2;
     fullRedraw = true;
@@ -655,6 +647,7 @@ void drawLinkPage(const NetStatus& net, bool fullRedraw) {
 
   if (s_linkStep == 0) {
     if (fullRedraw) {
+      invalidatePageCache();
       drawCardFrame(8, 28, 304, 176, true, 4);
       drawStepPill(18, 38, "CHOOSE CONNECTION");
       drawSolidButton(18, 66, 284, 38, "1. Phone QR Sign-In", true);
@@ -667,28 +660,29 @@ void drawLinkPage(const NetStatus& net, bool fullRedraw) {
   if (s_linkStep == 3) {
     BleStatus ble = bleGetStatus();
     bool active = ble.advertising || ble.connected;
-    if (fullRedraw) {
+    if (fullRedraw || active != s_lastBleActiveBtn) {
+      s_lastBleActiveBtn = active;
+      invalidatePageCache();
       drawCardFrame(8, 28, 304, 176, true, 4);
       drawStepPill(18, 38, "BLUETOOTH LINK");
       drawSolidButton(236, 36, 66, 24, "< Back", false);
+      drawSolidButton(18, 162, 284, 34, active ? "Turn Bluetooth Off" : "Start Bluetooth Pairing", !active);
     }
-    s_tft.fillRect(18, 68, 284, 86, COL_CARD);
-    setTftRoboto(ROBOTO_18_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(active ? COL_BLUE : COL_TEXT, COL_CARD, true);
-    s_tft.drawString(ble.connected ? "Connected to Browser"
-                                   : (ble.advertising ? "Ready to Pair (5m)" : "Bluetooth Idle"),
-                     18, 72);
 
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    char nameBuf[64];
+    const char* title = ble.connected ? "Connected to Browser"
+                      : (ble.advertising ? "Ready to Pair (5m)" : "Bluetooth Idle");
     const char* id = net.deviceId[0] ? net.deviceId : DEVICE_ID;
+    char nameBuf[64];
     snprintf(nameBuf, sizeof(nameBuf), "Unit: WSB-CYD-%s", id);
-    s_tft.drawString(nameBuf, 18, 102);
-    s_tft.drawString("Open dashboard > Pair Bluetooth", 18, 124);
 
-    drawSolidButton(18, 162, 284, 34, active ? "Turn Bluetooth Off" : "Start Bluetooth Pairing", !active);
+    char sig[160];
+    snprintf(sig, sizeof(sig), "BLE|%s|%s", title, nameBuf);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(18, 70, 280, 28, ROBOTO_20_BOLD, title, active ? COL_BLUE : COL_TEXT);
+    pushBandLine(18, 102, 280, 24, ROBOTO_16, nameBuf, COL_MUTED);
+    pushBandLine(18, 128, 280, 24, ROBOTO_16, "Open dashboard > Connect Link", COL_MUTED);
     return;
   }
 
@@ -704,35 +698,41 @@ void drawLinkPage(const NetStatus& net, bool fullRedraw) {
     snprintf(qrPayload, sizeof(qrPayload), "%s/?device=%s", DASHBOARD_BASE_URL, id);
   }
 
+  char rightLine[40];
+  if (isAp) {
+    snprintf(rightLine, sizeof(rightLine), "%s", net.apActive ? "AP Active" : "AP Standby");
+  } else {
+    snprintf(rightLine, sizeof(rightLine), "Code: %s", net.claimCode[0] ? net.claimCode : "syncing...");
+  }
+
   if (fullRedraw || strcmp(qrPayload, s_lastQrPayload) != 0) {
     snprintf(s_lastQrPayload, sizeof(s_lastQrPayload), "%s", qrPayload);
+    invalidatePageCache();
     s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
     drawQrMatrix(qrPayload);
 
     drawSolidButton(244, 32, 66, 24, "< Back", false);
-    setTftRoboto(ROBOTO_18_BOLD);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_TEXT, COL_BG, true);
-    s_tft.drawString(isAp ? "Join Setup Wi-Fi" : "Scan on Phone", 160, 64);
+    pushBandLine(158, 62, 154, 26, ROBOTO_20_BOLD, isAp ? "Join Setup AP" : "Scan on Phone", COL_TEXT, COL_BG);
 
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextColor(COL_MUTED, COL_BG, true);
     if (isAp) {
-      s_tft.drawString(AP_SETUP_SSID, 160, 92);
+      pushBandLine(158, 92, 154, 22, ROBOTO_16, AP_SETUP_SSID, COL_MUTED, COL_BG);
       char pbuf[32];
       snprintf(pbuf, sizeof(pbuf), "Pass: %s", AP_SETUP_PASS);
-      s_tft.drawString(pbuf, 160, 114);
-      s_tft.setTextColor(COL_BLUE, COL_BG, true);
-      s_tft.drawString("http://192.168.4.1", 160, 136);
-      drawSolidButton(160, 166, 150, 32, net.apActive ? "Stop Hotspot" : "Start Hotspot", !net.apActive);
-    } else {
-      char cbuf[32];
-      snprintf(cbuf, sizeof(cbuf), "Code: %s", net.claimCode[0] ? net.claimCode : "syncing...");
-      s_tft.setTextColor(COL_BLUE, COL_BG, true);
-      s_tft.drawString(cbuf, 160, 94);
-      s_tft.setTextColor(COL_MUTED, COL_BG, true);
-      s_tft.drawString(net.wifiConnected ? net.ip : "Waiting for Wi-Fi", 160, 118);
+      pushBandLine(158, 116, 154, 22, ROBOTO_16, pbuf, COL_MUTED, COL_BG);
+      pushBandLine(158, 140, 154, 22, ROBOTO_16, "192.168.4.1", COL_BLUE, COL_BG);
+      drawSolidButton(158, 168, 152, 30, net.apActive ? "Stop Hotspot" : "Start Hotspot", !net.apActive);
     }
+  }
+
+  if (!isAp) {
+    const char* subIp = net.wifiConnected ? net.ip : "Waiting for Wi-Fi";
+    char sig[128];
+    snprintf(sig, sizeof(sig), "QR1|%s|%s", rightLine, subIp);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(158, 94, 154, 24, ROBOTO_16, rightLine, COL_BLUE, COL_BG);
+    pushBandLine(158, 122, 154, 24, ROBOTO_16, subIp, COL_MUTED, COL_BG);
   }
 }
 
@@ -741,68 +741,65 @@ void drawLinkPage(const NetStatus& net, bool fullRedraw) {
 void drawSysPage(const NetStatus& net, const DeviceConfig& cfg, size_t bufferedCount, bool fullRedraw) {
   if (s_sysShowDiag) {
     if (fullRedraw) {
+      invalidatePageCache();
       drawCardFrame(8, 28, 304, 176, true, 4);
       drawStepPill(18, 38, "DIAGNOSTICS");
       drawSolidButton(236, 36, 66, 24, "< Back", false);
     }
-    s_tft.fillRect(18, 68, 284, 126, COL_CARD);
-    setTftRoboto(ROBOTO_14);
-    s_tft.setTextDatum(TL_DATUM);
-    s_tft.setTextColor(COL_TEXT, COL_CARD, true);
 
-    char buf[56];
+    // Quantize uptime to 1-second steps and heap to whole KB so we redraw at most 1 Hz, not 3 Hz
     uint32_t upSec = millis() / 1000UL;
-    snprintf(buf, sizeof(buf), "Uptime: %02lu:%02lu:%02lu · Cfg v%u",
+    uint32_t heapKb = ESP.getFreeHeap() / 1024UL;
+    char l1[56], l2[56], l3[56], l4[56];
+    snprintf(l1, sizeof(l1), "Up %02lu:%02lu:%02lu · Cfg v%u",
              static_cast<unsigned long>(upSec / 3600),
              static_cast<unsigned long>((upSec % 3600) / 60),
              static_cast<unsigned long>(upSec % 60), cfg.version);
-    s_tft.drawString(buf, 18, 72);
-
-    snprintf(buf, sizeof(buf), "Free Heap: %.1f KB · Queue: %u",
-             ESP.getFreeHeap() / 1024.0f, static_cast<unsigned>(bufferedCount));
-    s_tft.drawString(buf, 18, 96);
-
-    snprintf(buf, sizeof(buf), "MQTT: %lu ok / %lu err",
+    snprintf(l2, sizeof(l2), "Free Heap %lu KB · Q %u",
+             static_cast<unsigned long>(heapKb), static_cast<unsigned>(bufferedCount));
+    snprintf(l3, sizeof(l3), "MQTT %lu ok / %lu err",
              static_cast<unsigned long>(net.mqttSent), static_cast<unsigned long>(net.mqttFailed));
-    s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-    s_tft.drawString(buf, 18, 120);
+    snprintf(l4, sizeof(l4), "HTTP %lu ok / %lu err",
+             static_cast<unsigned long>(net.httpSent), static_cast<unsigned long>(net.httpFailed));
 
-    snprintf(buf, sizeof(buf), "HTTP: %lu ok / %lu err · LDR %u",
-             static_cast<unsigned long>(net.httpSent), static_cast<unsigned long>(net.httpFailed),
-             powerGetLdrRaw());
-    s_tft.drawString(buf, 18, 144);
+    char sig[256];
+    snprintf(sig, sizeof(sig), "DIAG|%s|%s|%s|%s", l1, l2, l3, l4);
+    if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+    snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+    pushBandLine(18, 70, 280, 24, ROBOTO_16, l1, COL_TEXT);
+    pushBandLine(18, 98, 280, 24, ROBOTO_16, l2, COL_TEXT);
+    pushBandLine(18, 126, 280, 24, ROBOTO_16, l3, COL_MUTED);
+    pushBandLine(18, 154, 280, 24, ROBOTO_16, l4, COL_MUTED);
     return;
   }
 
   if (fullRedraw) {
+    invalidatePageCache();
     drawCardFrame(8, 28, 304, 176, true, 4);
     drawStepPill(18, 38, "SYSTEM SUMMARY");
     drawSolidButton(18, 164, 138, 32, "Sync Rides", true);
     drawSolidButton(164, 164, 138, 32, "Diagnostics >", false);
   }
 
-  s_tft.fillRect(18, 68, 284, 86, COL_CARD);
   const char* devId = net.deviceId[0] ? net.deviceId : DEVICE_ID;
-  char head[64];
+  char head[64], line1[56], line2[56];
   snprintf(head, sizeof(head), "%s · FW v%s", devId, FW_VERSION);
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextDatum(TL_DATUM);
-  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-  s_tft.drawString(head, 18, 72);
-
-  setTftRoboto(ROBOTO_14);
-  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
-  char line1[56];
-  snprintf(line1, sizeof(line1), "Network: %s",
+  snprintf(line1, sizeof(line1), "Link: %s",
            net.mqttConnected ? "Cloud MQTT Connected"
                              : (net.wifiConnected ? net.ip : "Offline (buffering)"));
-  s_tft.drawString(line1, 18, 102);
-
-  char line2[56];
-  snprintf(line2, sizeof(line2), "Ride Storage: %s · %u queued",
+  snprintf(line2, sizeof(line2), "Storage: %s · %u queued",
            strcmp(sdlogStorageName(), "sd") == 0 ? "microSD" : "Flash",
            static_cast<unsigned>(sdlogPendingCount()));
-  s_tft.drawString(line2, 18, 124);
+
+  char sig[192];
+  snprintf(sig, sizeof(sig), "SYS|%s|%s|%s", head, line1, line2);
+  if (!fullRedraw && strcmp(sig, s_lastPageSig) == 0) return;
+  snprintf(s_lastPageSig, sizeof(s_lastPageSig), "%s", sig);
+
+  pushBandLine(18, 70, 280, 28, ROBOTO_20_BOLD, head, COL_TEXT);
+  pushBandLine(18, 102, 280, 24, ROBOTO_16, line1, COL_MUTED);
+  pushBandLine(18, 128, 280, 24, ROBOTO_16, line2, COL_MUTED);
 }
 
 }  // namespace
@@ -823,11 +820,14 @@ void uiInit() {
 
   s_statusSpr.setColorDepth(16);
   s_statusSpr.createSprite(SCREEN_W, TOP_BAR_H);
-  s_statusSpr.loadFont(ROBOTO_11);
+  s_statusSpr.loadFont(ROBOTO_13);
 
   s_toastSpr.setColorDepth(16);
   s_toastSpr.createSprite(TOAST_W, TOAST_H);
-  s_toastSpr.loadFont(ROBOTO_14);
+  s_toastSpr.loadFont(ROBOTO_16);
+
+  s_bandSpr.setColorDepth(16);
+  s_bandSpr.createSprite(BAND_MAX_W, BAND_MAX_H);
 }
 
 void uiShowSplash() {
@@ -835,10 +835,10 @@ void uiShowSplash() {
   s_tft.fillScreen(COL_BG);
   s_tft.fillRect(0, 0, SCREEN_W, 44, COL_BLUE);
 
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextDatum(TL_DATUM);
+  setTftRoboto(ROBOTO_20_BOLD);
+  s_tft.setTextDatum(ML_DATUM);
   s_tft.setTextColor(COL_WHITE, COL_BLUE, true);
-  s_tft.drawString("WSB Merito Telemetry", 16, 12);
+  s_tft.drawString("WSB Merito Telemetry", 16, 22);
 
   drawCardFrame(12, 58, 296, 150, true, 4);
   drawStepPill(24, 70, "STARTING HARDWARE");
@@ -846,19 +846,10 @@ void uiShowSplash() {
 
 void uiSplashStep(bool ok, const char* text) {
   ++s_splashStepCount;
-  // Procedural splash: update one clean focused progress step instead of dumping 8 lines
-  s_tft.fillRect(24, 98, 272, 92, COL_CARD);
-
   char stepLbl[28];
-  snprintf(stepLbl, sizeof(stepLbl), "Check %d", s_splashStepCount);
-  setTftRoboto(ROBOTO_14);
-  s_tft.setTextDatum(TL_DATUM);
-  s_tft.setTextColor(ok ? COL_BLUE : COL_MUTED, COL_CARD, true);
-  s_tft.drawString(stepLbl, 24, 102);
-
-  setTftRoboto(ROBOTO_18_BOLD);
-  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
-  s_tft.drawString(text, 24, 128);
+  snprintf(stepLbl, sizeof(stepLbl), "Step %d", s_splashStepCount);
+  pushBandLine(24, 98, 268, 24, ROBOTO_16, stepLbl, ok ? COL_BLUE : COL_MUTED);
+  pushBandLine(24, 124, 268, 28, ROBOTO_20_BOLD, text, COL_TEXT);
 
   int barW = min(272, s_splashStepCount * 38);
   s_tft.drawRoundRect(24, 166, 272, 12, 3, COL_BORDER);
@@ -869,6 +860,8 @@ void uiBeginLive(UiPage initialPage) {
   if (initialPage == PAGE_QR && !settingsHasWifiCredentials()) {
     s_linkStep = 2;
   }
+  s_lastStatusSig[0] = '\0';
+  invalidatePageCache();
   s_page.store(static_cast<uint8_t>(initialPage));
   s_needFullPageRedraw.store(true);
   s_lastUiUpdateMs = 0;
@@ -877,6 +870,7 @@ void uiBeginLive(UiPage initialPage) {
 void uiSetPage(UiPage page) {
   uint8_t p = static_cast<uint8_t>(page) % PAGE_COUNT;
   s_page.store(p);
+  invalidatePageCache();
   s_needFullPageRedraw.store(true);
   s_lastUiUpdateMs = 0;
 }
@@ -943,13 +937,15 @@ void uiPollTouch() {
     return;
   }
 
-  // Bottom navigation bar
   if (mappedY >= 208) {
     int tab = constrain(mappedX / 80, 0, PAGE_COUNT - 1);
-    s_page.store(static_cast<uint8_t>(tab));
-    s_needFullPageRedraw.store(true);
-    s_lastUiUpdateMs = 0;
-    netRequestStatusPublish();
+    if (tab != static_cast<int>(s_page.load())) {
+      s_page.store(static_cast<uint8_t>(tab));
+      invalidatePageCache();
+      s_needFullPageRedraw.store(true);
+      s_lastUiUpdateMs = 0;
+      netRequestStatusPublish();
+    }
     return;
   }
 
@@ -958,7 +954,7 @@ void uiPollTouch() {
   if (cur == PAGE_ENV) {
     if (s_envGridMode) {
       s_envGridMode = false;
-    } else if (mappedY >= 160 && mappedY <= 202) {
+    } else if (mappedY >= 158 && mappedY <= 202) {
       if (mappedX < 102) {
         s_envMetricStep = (s_envMetricStep + 3) % 4;
       } else if (mappedX <= 218) {
@@ -969,6 +965,7 @@ void uiPollTouch() {
     } else {
       s_envMetricStep = (s_envMetricStep + 1) % 4;
     }
+    invalidatePageCache();
     s_needFullPageRedraw.store(true);
     s_lastUiUpdateMs = 0;
     return;
@@ -981,6 +978,7 @@ void uiPollTouch() {
         netRequestRideUpload();
         uiShowToast("Ride saved - syncing", 2500);
         netRequestStatusPublish();
+        invalidatePageCache();
         s_needFullPageRedraw.store(true);
         s_lastUiUpdateMs = 0;
       }
@@ -989,6 +987,7 @@ void uiPollTouch() {
     if (s_gpsShowCoords) {
       if (mappedX >= 230 && mappedY <= 66) {
         s_gpsShowCoords = false;
+        invalidatePageCache();
         s_needFullPageRedraw.store(true);
         s_lastUiUpdateMs = 0;
       }
@@ -1005,6 +1004,7 @@ void uiPollTouch() {
       } else {
         s_gpsShowCoords = true;
       }
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
     }
@@ -1017,23 +1017,25 @@ void uiPollTouch() {
       else if (mappedY >= 108 && mappedY <= 152) s_linkStep = 3;
       else if (mappedY >= 154 && mappedY <= 202) s_linkStep = 2;
       s_lastQrPayload[0] = '\0';
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
       return;
     }
-    // < Back button in top-right
     if (mappedX >= 232 && mappedY >= 28 && mappedY <= 64) {
       if (s_linkStep == 2 && portalIsActive() && settingsHasWifiCredentials()) {
         portalStop();
       }
       s_linkStep = 0;
       s_lastQrPayload[0] = '\0';
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
       return;
     }
     if (s_linkStep == 3 && mappedY >= 156 && mappedY <= 202) {
       bleToggle();
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
       return;
@@ -1045,6 +1047,7 @@ void uiPollTouch() {
         portalStart();
       }
       s_lastQrPayload[0] = '\0';
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
       netRequestStatusPublish();
@@ -1057,6 +1060,7 @@ void uiPollTouch() {
     if (s_sysShowDiag) {
       if (mappedX >= 230 && mappedY <= 66) {
         s_sysShowDiag = false;
+        invalidatePageCache();
         s_needFullPageRedraw.store(true);
         s_lastUiUpdateMs = 0;
       }
@@ -1069,6 +1073,7 @@ void uiPollTouch() {
       } else {
         s_sysShowDiag = true;
       }
+      invalidatePageCache();
       s_needFullPageRedraw.store(true);
       s_lastUiUpdateMs = 0;
     }
@@ -1087,16 +1092,22 @@ void uiUpdate(const EnvReading& env,
   }
   if (s_wasScreenOff) {
     s_wasScreenOff = false;
+    s_lastStatusSig[0] = '\0';
+    invalidatePageCache();
     s_needFullPageRedraw.store(true);
   }
   if (s_pendingInvertChange.exchange(false)) {
     s_tft.invertDisplay(s_displayInverted.load());
+    s_lastStatusSig[0] = '\0';
+    invalidatePageCache();
     s_needFullPageRedraw.store(true);
   }
 
   uint32_t now = millis();
   char toastMsg[64] = "";
   bool toastActive = false;
+  static char s_lastDrawnToast[64] = "";
+
   if (s_toastMutex) {
     xSemaphoreTake(s_toastMutex, portMAX_DELAY);
     if (s_toastUntilMs != 0 && static_cast<int32_t>(s_toastUntilMs - now) > 0) {
@@ -1108,7 +1119,11 @@ void uiUpdate(const EnvReading& env,
     xSemaphoreGive(s_toastMutex);
   }
   bool toastExpired = (s_toastWasVisible && !toastActive);
-  if (toastExpired) s_toastWasVisible = false;
+  if (toastExpired) {
+    s_toastWasVisible = false;
+    s_lastDrawnToast[0] = '\0';
+    invalidatePageCache();
+  }
 
   bool urgent = s_needFullPageRedraw.load() || forceRedraw || toastExpired;
   if (!urgent && (now - s_lastUiUpdateMs) < UI_REFRESH_MS) return;
@@ -1121,7 +1136,7 @@ void uiUpdate(const EnvReading& env,
     drawBottomNav(activePage);
   }
 
-  drawStatusBar(gps, net, bufferedCount);
+  drawStatusBar(gps, net, bufferedCount, full);
 
   OtaStatus ota = otaGetStatus();
   if (ota.active) {
@@ -1131,6 +1146,7 @@ void uiUpdate(const EnvReading& env,
   }
   if (s_otaOverlayWasActive) {
     s_otaOverlayWasActive = false;
+    invalidatePageCache();
     s_needFullPageRedraw.store(true);
     return;
   }
@@ -1146,6 +1162,7 @@ void uiUpdate(const EnvReading& env,
   }
   if (s_passkeyOverlayWasActive) {
     s_passkeyOverlayWasActive = false;
+    invalidatePageCache();
     s_needFullPageRedraw.store(true);
     return;
   }
@@ -1154,7 +1171,8 @@ void uiUpdate(const EnvReading& env,
     if (full || !s_consentDrawn || s_lastConsentStepDrawn != s_consentStep) {
       drawConsentWizard();
     }
-    if (toastActive) {
+    if (toastActive && (!s_toastWasVisible || strcmp(toastMsg, s_lastDrawnToast) != 0)) {
+      snprintf(s_lastDrawnToast, sizeof(s_lastDrawnToast), "%s", toastMsg);
       drawToastBanner(toastMsg);
       s_toastWasVisible = true;
     }
@@ -1162,24 +1180,28 @@ void uiUpdate(const EnvReading& env,
   }
   s_consentDrawn = false;
 
-  switch (activePage) {
-    case PAGE_ENV:
-      drawEnvPage(env, full);
-      break;
-    case PAGE_GPS:
-      drawGpsPage(gps, cfg, full);
-      break;
-    case PAGE_QR:
-      drawLinkPage(net, full);
-      break;
-    case PAGE_SYS:
-      drawSysPage(net, cfg, bufferedCount, full);
-      break;
-    default:
-      break;
+  // Do not redraw underlying card lines while toast banner overlaps y=28..54 unless full redraw
+  if (!toastActive || full) {
+    switch (activePage) {
+      case PAGE_ENV:
+        drawEnvPage(env, full);
+        break;
+      case PAGE_GPS:
+        drawGpsPage(gps, cfg, full);
+        break;
+      case PAGE_QR:
+        drawLinkPage(net, full);
+        break;
+      case PAGE_SYS:
+        drawSysPage(net, cfg, bufferedCount, full);
+        break;
+      default:
+        break;
+    }
   }
 
-  if (toastActive) {
+  if (toastActive && (full || !s_toastWasVisible || strcmp(toastMsg, s_lastDrawnToast) != 0)) {
+    snprintf(s_lastDrawnToast, sizeof(s_lastDrawnToast), "%s", toastMsg);
     drawToastBanner(toastMsg);
     s_toastWasVisible = true;
   }
