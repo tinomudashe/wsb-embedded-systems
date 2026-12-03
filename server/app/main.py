@@ -766,8 +766,15 @@ async def import_ride_csv(
     if len(raw) > MAX_RIDE_BYTES:
         raise HTTPException(413, f"ride larger than {MAX_RIDE_BYTES} bytes")
     safe_name = os.path.basename((filename or f"{kind}.csv").replace("\\", "/"))[:200] or f"{kind}.csv"
+    offset_applied = request.headers.get("x-gps-offset-applied") == "1"
     return await asyncio.to_thread(
-        _process_ride_upload, device_id, safe_name, raw, kind=kind, label=label
+        _process_ride_upload,
+        device_id,
+        safe_name,
+        raw,
+        kind=kind,
+        label=label,
+        offset_applied=offset_applied,
     )
 
 

@@ -779,3 +779,128 @@ bool sdlogUploadPending() {
   }
   return uploadOk;
 }
+
+bool sdlogBleListPending(String& outJson) {
+  if (!takeMutex()) return false;
+  if (s_active.load()) {
+    giveMutex();
+    outJson = "{\"ev\":\"list\",\"busy\":true,\"files\":[]}";
+    return true;
+  }
+  fs::FS* fs = mountStorageLocked();
+  if (!fs) {
+    giveMutex();
+    outJson = "{\"ev\":\"list\",\"files\":[]}";
+    return true;
+  }
+
+  bool usingSd = (fs == &SD);
+  if (usingSd) busToSdLocked();
+
+  JsonDocument doc;
+  doc["ev"] = "list";
+  JsonArray arr = doc["files"].to<JsonArray>();
+  File dir = fs->open("/");
+  if (dir) {
+    int count = 0;
+    for (; count < 16;) {
+      File entry = dir.openNextFile();
+      if (!entry) break;
+      if (!entry.isDirectory() && isRideCsv(entry.name())) {
+        JsonObject item = arr.add<JsonObject>();
+        item["name"] = baseName(entry.name());
+        item["size"] = static_cast<uint32_t>(entry.size());
+        ++count;
+      }
+      entry.close();
+    }
+    dir.close();
+  }
+
+  if (usingSd) busToTouchLocked();
+  scanLocked(*fs);
+  releaseStorageLocked();
+  giveMutex();
+
+  serializeJson(doc, outJson);
+  return true;
+}
+
+int sdlogBleReadChunk(const char* filename, size_t offset, uint8_t* outBuf, size_t maxLen) {
+  if (!filename || !outBuf || maxLen == 0) return -1;
+  const char* clean = baseName(filename);
+  if (!isRideCsv(clean) || strchr(clean, '/') != nullptr) return -1;
+
+  if (!takeMutex()) return -1;
+  if (s_active.load()) {
+    giveMutex();
+    return -1;
+  }
+  fs::FS* fs = mountStorageLocked();
+  if (!fs) {
+    giveMutex();
+    return -1;
+  }
+
+  bool usingSd = (fs == &SD);
+  if (usingSd) busToSdLocked();
+
+  char path[48];
+  snprintf(path, sizeof(path), "/%s", clean);
+  int readBytes = -1;
+  File f = fs->open(path, FILE_READ);
+  if (f) {
+    size_t sz = f.size();
+    if (offset >= sz) {
+      readBytes = 0;
+    } else if (f.seek(offset)) {
+      size_t want = min(maxLen, sz - offset);
+      readBytes = static_cast<int>(f.read(outBuf, want));
+    }
+    f.close();
+  }
+
+  if (usingSd) busToTouchLocked();
+  releaseStorageLocked();
+  giveMutex();
+  return readBytes;
+}
+
+bool sdlogBleDeleteRide(const char* filename) {
+  if (!filename) return false;
+  const char* clean = baseName(filename);
+  if (!isRideCsv(clean) || strchr(clean, '/') != nullptr) return false;
+
+  if (!takeMutex()) return false;
+  if (s_active.load()) {
+    giveMutex();
+    return false;
+  }
+  fs::FS* fs = mountStorageLocked();
+  if (!fs) {
+    giveMutex();
+    return false;
+  }
+
+  bool usingSd = (fs == &SD);
+  if (usingSd) busToSdLocked();
+
+  char path[48];
+  snprintf(path, sizeof(path), "/%s", clean);
+  bool removed = fs->remove(path);
+  if (!removed) {
+    removed = renameFileLocked(*fs, path, ".done");
+  }
+  removeDoneFilesLocked(*fs, 4);
+
+  if (usingSd) busToTouchLocked();
+  scanLocked(*fs);
+  releaseStorageLocked();
+  giveMutex();
+
+  if (removed) {
+    netLogEvent("INFO", "ble_ride", "Synced and removed offline ride CSV via Bluetooth");
+    netRequestStatusPublish();
+  }
+  return removed;
+}

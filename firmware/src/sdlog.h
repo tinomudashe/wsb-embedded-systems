@@ -46,3 +46,8 @@ bool sdlogUploadPending();
 // these helpers so a concurrent SD transfer cannot change the bus pins mid-read.
 bool sdlogBusLock(uint32_t timeoutMs = 50);
 void sdlogBusUnlock();
+
+// Pull-based offline ride CSV sync helpers for BLE transfer.
+bool sdlogBleListPending(String& outJson);
+int sdlogBleReadChunk(const char* filename, size_t offset, uint8_t* outBuf, size_t maxLen);
+bool sdlogBleDeleteRide(const char* filename);

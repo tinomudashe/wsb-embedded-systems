@@ -19,6 +19,7 @@ export default function FirmwareBluetoothPanel({
   onToggleBleRelay,
   onProvisionWifiBle,
   onFlashFirmwareBle,
+  onSyncRidesBle,
   onSendCommand,
   onNotify,
 }) {
@@ -40,6 +41,8 @@ export default function FirmwareBluetoothPanel({
   // BLE OTA progress state
   const [bleOtaBusy, setBleOtaBusy] = useState(false);
   const [bleOtaPct, setBleOtaPct] = useState(0);
+  const [bleRideBusy, setBleRideBusy] = useState(false);
+  const [bleRideStatus, setBleRideStatus] = useState('');
 
   const loadReleases = useCallback(async () => {
     setLoadingRel(true);
@@ -192,9 +195,39 @@ export default function FirmwareBluetoothPanel({
 
         <div className="cfg-actions" style={{ justifyContent: 'flex-start', marginBottom: 12 }}>
           {bleState?.connected ? (
-            <button type="button" className="btn" onClick={onDisconnectBle}>
-              Disconnect Bluetooth
-            </button>
+            <>
+              <button type="button" className="btn" onClick={onDisconnectBle}>
+                Disconnect Bluetooth
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={bleRideBusy || bleOtaBusy}
+                onClick={async () => {
+                  setBleRideBusy(true);
+                  setBleRideStatus('Checking board storage…');
+                  try {
+                    const count = await onSyncRidesBle?.((p) => {
+                      const pct = p.total ? `${Math.round((p.offset * 100) / p.total)}%` : `${p.offset} B`;
+                      setBleRideStatus(`Pulling ${p.file} (${p.index}/${p.count}) · ${pct}`);
+                    });
+                    setBleRideStatus('');
+                    onNotify?.(
+                      count > 0
+                        ? `Synced ${count} offline ride(s) over Bluetooth`
+                        : 'No queued offline rides on board storage'
+                    );
+                  } catch (err) {
+                    setBleRideStatus('');
+                    onNotify?.(err.message, 'err');
+                  } finally {
+                    setBleRideBusy(false);
+                  }
+                }}
+              >
+                {bleRideBusy ? 'Syncing Rides…' : 'Sync Offline Rides (BLE)'}
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -225,6 +258,11 @@ export default function FirmwareBluetoothPanel({
             onChange={(v) => onToggleBleRelay?.(v)}
             label="Relay live Bluetooth telemetry packets to cloud server"
           />
+          {bleRideStatus && (
+            <p className="small mono" role="status" style={{ marginTop: 6 }}>
+              {bleRideStatus}
+            </p>
+          )}
         </div>
 
         {bleState?.connected && (

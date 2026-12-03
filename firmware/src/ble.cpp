@@ -9,6 +9,7 @@
 #include "net.h"
 #include "ota.h"
 #include "portal.h"
+#include "sdlog.h"
 #include "settings.h"
 #include "ui.h"
 
@@ -25,6 +26,7 @@ NimBLECharacteristic* s_telemetryChar = nullptr;
 NimBLECharacteristic* s_commandChar = nullptr;
 NimBLECharacteristic* s_configChar = nullptr;
 NimBLECharacteristic* s_otaChar = nullptr;
+NimBLECharacteristic* s_ridesChar = nullptr;
 
 void buildConfigJson(String& out) {
   DeviceConfig cfg = settingsGet();
@@ -256,10 +258,72 @@ class OtaCallbacks : public NimBLECharacteristicCallbacks {
   }
 };
 
+class RidesCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* pCharacteristic) override {
+    if (!s_ridesChar) return;
+    std::string val = pCharacteristic->getValue();
+    if (val.empty()) return;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, val.data(), val.size()) || !doc.is<JsonObject>()) {
+      const char* errJson = "{\"ev\":\"error\",\"msg\":\"invalid JSON\"}";
+      s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(errJson), strlen(errJson));
+      s_ridesChar->notify();
+      return;
+    }
+
+    const char* op = doc["op"] | "";
+    if (strcmp(op, "list") == 0) {
+      String out;
+      if (sdlogBleListPending(out)) {
+        s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(out.c_str()), out.length());
+      } else {
+        const char* busyJson = "{\"ev\":\"error\",\"msg\":\"storage busy\"}";
+        s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(busyJson), strlen(busyJson));
+      }
+      s_ridesChar->notify();
+    } else if (strcmp(op, "read") == 0) {
+      const char* name = doc["name"] | "";
+      size_t offset = doc["offset"] | 0U;
+      uint8_t pkt[224];
+      pkt[0] = 0x02;
+      int n = sdlogBleReadChunk(name, offset, pkt + 1, sizeof(pkt) - 1);
+      if (n > 0) {
+        s_ridesChar->setValue(pkt, static_cast<size_t>(n + 1));
+        s_ridesChar->notify();
+      } else if (n == 0) {
+        JsonDocument eofDoc;
+        eofDoc["ev"] = "eof";
+        eofDoc["name"] = name;
+        String out;
+        serializeJson(eofDoc, out);
+        s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(out.c_str()), out.length());
+        s_ridesChar->notify();
+      } else {
+        const char* errJson = "{\"ev\":\"error\",\"msg\":\"read failed\"}";
+        s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(errJson), strlen(errJson));
+        s_ridesChar->notify();
+      }
+    } else if (strcmp(op, "delete") == 0) {
+      const char* name = doc["name"] | "";
+      bool ok = sdlogBleDeleteRide(name);
+      JsonDocument delDoc;
+      delDoc["ev"] = ok ? "deleted" : "error";
+      delDoc["name"] = name;
+      if (!ok) delDoc["msg"] = "delete failed";
+      String out;
+      serializeJson(delDoc, out);
+      s_ridesChar->setValue(reinterpret_cast<const uint8_t*>(out.c_str()), out.length());
+      s_ridesChar->notify();
+    }
+  }
+};
+
 ServerCallbacks s_serverCb;
 CommandCallbacks s_cmdCb;
 ConfigCallbacks s_cfgCb;
 OtaCallbacks s_otaCb;
+RidesCallbacks s_ridesCb;
 
 void ensureBleInitialized() {
   if (s_server != nullptr) return;
@@ -303,6 +367,11 @@ void ensureBleInitialized() {
       NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR |
           NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::NOTIFY);
   s_otaChar->setCallbacks(&s_otaCb);
+
+  s_ridesChar = svc->createCharacteristic(
+      BLE_CHAR_RIDES_UUID,
+      NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::NOTIFY);
+  s_ridesChar->setCallbacks(&s_ridesCb);
 
   svc->start();
 

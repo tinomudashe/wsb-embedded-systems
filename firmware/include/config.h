@@ -20,6 +20,7 @@
 #define BLE_CHAR_COMMAND_UUID   "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 #define BLE_CHAR_CONFIG_UUID    "6e400004-b5a3-f393-e0a9-e50e24dcca9e"
 #define BLE_CHAR_OTA_UUID       "6e400005-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_CHAR_RIDES_UUID     "6e400006-b5a3-f393-e0a9-e50e24dcca9e"
 
 // Display / Backlight (TFT SPI pins configured via platformio.ini build_flags)
 #define PIN_TFT_BL 21

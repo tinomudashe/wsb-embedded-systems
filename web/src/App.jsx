@@ -680,6 +680,39 @@ export default function App() {
     return bleClientRef.current.flashFirmware(arrayBuffer, opts);
   }
 
+  async function handleSyncRidesBle(onProgress) {
+    if (!bleClientRef.current?.connected) {
+      throw new Error('Connect to the ESP32 via Bluetooth first');
+    }
+    const pulled = await bleClientRef.current.pullPendingRides({ onProgress });
+    let imported = 0;
+    for (const item of pulled) {
+      const res = await fetch(
+        `/api/devices/${encodeURIComponent(deviceIdRef.current)}/rides/import?kind=ride`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'text/csv',
+            'X-Filename': item.name,
+            'X-GPS-Offset-Applied': '1',
+          },
+          body: item.bytes,
+        }
+      );
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail?.message || errBody.detail || `Failed importing ${item.name}`);
+      }
+      await bleClientRef.current.deleteSyncedRide(item.name);
+      imported += 1;
+    }
+    if (imported > 0) {
+      setRideEventSeq((s) => s + 1);
+    }
+    return imported;
+  }
+
   async function handleSimulatePacket(payload) {
     const res = await api(`/api/devices/${encodeURIComponent(deviceId)}/simulate`, {
       method: 'POST',
@@ -894,6 +927,7 @@ export default function App() {
                 onToggleBleRelay={(v) => setBleState((prev) => ({ ...prev, relayToServer: v }))}
                 onProvisionWifiBle={handleProvisionWifiBle}
                 onFlashFirmwareBle={handleFlashFirmwareBle}
+                onSyncRidesBle={handleSyncRidesBle}
                 onSendCommand={handleSendCommand}
                 onNotify={showToast}
               />
