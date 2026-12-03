@@ -11,7 +11,7 @@
 #endif
 
 // Firmware metadata
-#define FW_VERSION "1.2.1"
+#define FW_VERSION "1.3.0"
 
 // BLE GATT service & characteristic UUIDs + idle timeout
 #define BLE_ADV_IDLE_TIMEOUT_MS 300000UL
@@ -34,12 +34,12 @@
 #define PIN_TOUCH_CS 33
 #define PIN_TOUCH_IRQ 36
 
-// Default raw touch calibration bounds (0..4095)
+// Default raw touch calibration bounds (0..4095) & light-tap pressure threshold
 #define TOUCH_RAW_MIN_X 240
 #define TOUCH_RAW_MAX_X 3800
 #define TOUCH_RAW_MIN_Y 250
 #define TOUCH_RAW_MAX_Y 3800
-#define TOUCH_DEBOUNCE_MS 250
+#define TOUCH_Z_THRESHOLD 170
 
 // Onboard RGB LED (active LOW)
 #define PIN_LED_R 4

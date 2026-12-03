@@ -184,11 +184,12 @@ void sensorsInit() {
       uint8_t chipId = 0;
       if (readI2cReg8(addr, BME_REG_CHIP_ID, chipId) && chipId == CHIP_ID_BME280) {
         if (s_bme280.begin(addr, &Wire)) {
-          s_bme280.setSampling(Adafruit_BME280::MODE_FORCED,
+          s_bme280.setSampling(Adafruit_BME280::MODE_NORMAL,
                                Adafruit_BME280::SAMPLING_X4,
                                Adafruit_BME280::SAMPLING_X4,
                                Adafruit_BME280::SAMPLING_X4,
-                               Adafruit_BME280::FILTER_X4);
+                               Adafruit_BME280::FILTER_X4,
+                               Adafruit_BME280::STANDBY_MS_500);
           s_reading.envChip = ENV_BME280;
           s_reading.envAddr = addr;
           Serial.printf("[SENS] Detected BME280 at 0x%02X\n", addr);
@@ -255,12 +256,10 @@ void sensorsUpdate(const DeviceConfig& cfg) {
       }
     }
   } else if (s_reading.envChip == ENV_BME280) {
-    if (s_bme280.takeForcedMeasurement()) {
-      applyEnvironmentalValues(s_bme280.readTemperature(),
-                               s_bme280.readHumidity(),
-                               s_bme280.readPressure() / 100.0f,
-                               false, 0.0f, cfg);
-    }
+    applyEnvironmentalValues(s_bme280.readTemperature(),
+                             s_bme280.readHumidity(),
+                             s_bme280.readPressure() / 100.0f,
+                             false, 0.0f, cfg);
   }
 
   // Default AQI source to BME680 IAQ if available, then allow ENS160 to override

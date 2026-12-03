@@ -184,6 +184,6 @@ void loop() {
 
   uiUpdate(env, gps, net, cfg, telemetryBufferCount());
 
-  // Yield cleanly while still draining GPS UART2 frequently enough to prevent RX overflow
-  delay(powerIsScreenOff() ? 50 : 20);
+  // Yield cleanly while keeping LVGL's 5-10 ms touch & dirty-rect engine snappy
+  delay(powerIsScreenOff() ? 50 : 3);
 }
