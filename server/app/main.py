@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError as PydanticValidationError
 
-from . import auth, config, db, mqtt_bridge, store
+from . import auth, config, db, maps, mqtt_bridge, store
 from .live import hub
 from .schemas import (
     DeviceBootstrapRequest,
@@ -35,6 +35,8 @@ from .schemas import (
     ProfileUpdate,
     QrRedeemRequest,
     RegisterRequest,
+    RideUpdateRequest,
+    SaveLiveRideRequest,
     ValidationError,
     normalize_telemetry,
     utcnow_iso,
@@ -165,13 +167,22 @@ def _parse_ride_csv(raw: bytes, device_id: str) -> tuple[list[dict], list[dict],
     return accepted, errors, rejected, warnings_total
 
 
-def _process_ride_upload(device_id: str, filename: str, raw: bytes) -> dict:
+def _process_ride_upload(
+    device_id: str,
+    filename: str,
+    raw: bytes,
+    *,
+    kind: str = "ride",
+    label: str = "",
+) -> dict:
     sha256 = hashlib.sha256(raw).hexdigest()
     existing = store.find_ride_by_hash(device_id, sha256)
     if existing:
         return {
             "ok": True,
             "ride_id": existing["id"],
+            "kind": existing["kind"],
+            "label": existing["label"],
             "inserted": 0,
             "rejected": existing.get("rejected_count") or 0,
             "warnings": 0,
@@ -193,11 +204,15 @@ def _process_ride_upload(device_id: str, filename: str, raw: bytes) -> dict:
                       f"Ride {filename}: {warnings_total} out-of-range value(s) nulled", level="WARN",
                       device_id=device_id)
 
-    duplicate, ride = store.save_ride(device_id, filename, sha256, accepted, rejected)
+    duplicate, ride = store.save_ride(
+        device_id, filename, sha256, accepted, rejected, kind=kind, label=label
+    )
     if duplicate:
         return {
             "ok": True,
             "ride_id": ride["id"],
+            "kind": ride["kind"],
+            "label": ride["label"],
             "inserted": 0,
             "rejected": ride.get("rejected_count") or 0,
             "warnings": warnings_total,
@@ -209,6 +224,8 @@ def _process_ride_upload(device_id: str, filename: str, raw: bytes) -> dict:
     return {
         "ok": True,
         "ride_id": ride["id"],
+        "kind": ride["kind"],
+        "label": ride["label"],
         "inserted": len(accepted),
         "rejected": rejected,
         "warnings": warnings_total,
@@ -256,8 +273,8 @@ app = FastAPI(title="WSB Telemetry API", version="1.1.0", lifespan=lifespan,
 
 CSP = ("default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; "
        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-       "img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://server.arcgisonline.com; "
-       "connect-src 'self' ws: wss: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://server.arcgisonline.com; "
+       "img-src 'self' data: blob: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://server.arcgisonline.com https://api.mapbox.com; "
+       "connect-src 'self' ws: wss: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://server.arcgisonline.com https://api.mapbox.com; "
        "font-src 'self' data: https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 
 
@@ -626,10 +643,75 @@ def rejected(device_id: str, user: str = Depends(auth.require_user), limit: int 
 
 
 @app.get("/api/devices/{device_id}/rides")
-def device_rides(device_id: str, user: str = Depends(auth.require_user),
-                 limit: int = Query(50, ge=1, le=200)):
+def device_rides(
+    device_id: str,
+    user: str = Depends(auth.require_user),
+    limit: int = Query(50, ge=1, le=200),
+    kind: str | None = Query(None, pattern="^(ride|station)$"),
+):
     _device_or_404(device_id)
-    return store.list_rides(device_id, limit)
+    return store.list_rides(device_id, limit, kind=kind)
+
+
+@app.post("/api/devices/{device_id}/rides/from-live")
+async def save_live_ride(
+    device_id: str,
+    body: SaveLiveRideRequest,
+    user: str = Depends(auth.require_user),
+):
+    _device_or_404(device_id)
+    try:
+        duplicate, ride = await asyncio.to_thread(
+            store.save_ride_from_live,
+            device_id,
+            body.hours,
+            kind=body.kind,
+            label=body.label,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "duplicate": duplicate, "ride": ride}
+
+
+@app.post("/api/devices/{device_id}/rides/import")
+async def import_ride_csv(
+    device_id: str,
+    request: Request,
+    kind: str = Query("ride", pattern="^(ride|station)$"),
+    label: str = Query("", max_length=120),
+    user: str = Depends(auth.require_user),
+):
+    """Browser-authenticated CSV ride/station import."""
+    _device_or_404(device_id)
+    content_type = (request.headers.get("content-type") or "").lower()
+    filename = request.headers.get("x-filename") or ""
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        upload = form.get("file")
+        if upload is None or not hasattr(upload, "read"):
+            raise HTTPException(400, "multipart body must include a 'file' field")
+        raw = await upload.read(MAX_RIDE_BYTES + 1)
+        filename = filename or getattr(upload, "filename", "") or ""
+    else:
+        raw = await request.body()
+    if len(raw) > MAX_RIDE_BYTES:
+        raise HTTPException(413, f"ride larger than {MAX_RIDE_BYTES} bytes")
+    safe_name = os.path.basename((filename or f"{kind}.csv").replace("\\", "/"))[:200] or f"{kind}.csv"
+    return await asyncio.to_thread(
+        _process_ride_upload, device_id, safe_name, raw, kind=kind, label=label
+    )
+
+
+@app.patch("/api/rides/{ride_id}")
+def patch_ride(
+    ride_id: str,
+    body: RideUpdateRequest,
+    user: str = Depends(auth.require_user),
+):
+    updated = store.update_ride(ride_id, kind=body.kind, label=body.label)
+    if not updated:
+        raise HTTPException(404, "ride not found")
+    return updated
 
 
 @app.get("/api/rides/{ride_id}")
@@ -809,6 +891,40 @@ def export_csv(device_id: str, user: str = Depends(auth.require_user),
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
+# ======================== Maps & Reverse Geocoding =====================
+
+@app.get("/api/maps/status")
+async def maps_status(user: str = Depends(auth.require_user)):
+    return await asyncio.to_thread(maps.get_map_status)
+
+
+@app.get("/api/maps/tiles/{z}/{x}/{y}")
+async def maps_tile(z: int, x: int, y: int, user: str = Depends(auth.require_user)):
+    if z < 0 or z > 22:
+        raise HTTPException(400, "invalid zoom level")
+    max_coord = 1 << z
+    if x < 0 or x >= max_coord or y < 0 or y >= max_coord:
+        raise HTTPException(400, "tile coordinates out of range")
+    tile = await asyncio.to_thread(maps.fetch_google_tile, z, x, y)
+    if tile is None:
+        raise HTTPException(502, "google map tile unavailable")
+    content, media_type = tile
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/maps/geocode")
+async def maps_geocode(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lon: float = Query(..., ge=-180.0, le=180.0),
+    user: str = Depends(auth.require_user),
+):
+    return await asyncio.to_thread(maps.reverse_geocode, lat, lon)
+
+
 # ============================== WebSocket ==============================
 
 @app.websocket("/ws")
@@ -847,6 +963,11 @@ async def ws(websocket: WebSocket):
 # ============================== Web UI ================================
 
 @app.get("/", include_in_schema=False)
+@app.get("/overview", include_in_schema=False)
+@app.get("/rides", include_in_schema=False)
+@app.get("/board", include_in_schema=False)
+@app.get("/calibration", include_in_schema=False)
+@app.get("/logs", include_in_schema=False)
 def index():
     return FileResponse(config.STATIC_DIR / "index.html")
 

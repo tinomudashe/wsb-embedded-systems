@@ -389,6 +389,8 @@ def _hydrate_ride(row: dict | None) -> dict | None:
     if not row:
         return None
     out = dict(row)
+    out["kind"] = out.get("kind") if out.get("kind") in ("ride", "station") else "ride"
+    out["label"] = out.get("label") or ""
     try:
         out["stats"] = json.loads(out.pop("stats_json") or "{}")
     except (TypeError, ValueError):
@@ -406,9 +408,17 @@ def find_ride_by_hash(device_id: str, sha256: str) -> dict | None:
                                 (device_id, sha256)))
 
 
-def list_rides(device_id: str, limit: int = 50) -> list[dict]:
-    rows = db.query("SELECT * FROM rides WHERE device_id = ? ORDER BY started_at DESC, uploaded_at DESC LIMIT ?",
-                    (device_id, limit))
+def list_rides(device_id: str, limit: int = 50, kind: str | None = None) -> list[dict]:
+    if kind in ("ride", "station"):
+        rows = db.query(
+            "SELECT * FROM rides WHERE device_id = ? AND kind = ? ORDER BY started_at DESC, uploaded_at DESC LIMIT ?",
+            (device_id, kind, limit),
+        )
+    else:
+        rows = db.query(
+            "SELECT * FROM rides WHERE device_id = ? ORDER BY started_at DESC, uploaded_at DESC LIMIT ?",
+            (device_id, limit),
+        )
     return [_hydrate_ride(r) for r in rows]
 
 
@@ -421,31 +431,44 @@ def ride_track(ride_id: str, limit: int = 50000) -> list[dict]:
     )
 
 
-def save_ride(device_id: str, filename: str, sha256: str, records: list[dict],
-              rejected_count: int = 0) -> tuple[bool, dict]:
-    """Persist an uploaded ride idempotently. Returns (duplicate, ride)."""
+def save_ride(
+    device_id: str,
+    filename: str,
+    sha256: str,
+    records: list[dict],
+    rejected_count: int = 0,
+    *,
+    kind: str = "ride",
+    label: str = "",
+) -> tuple[bool, dict]:
+    """Persist an uploaded or snapshotted ride/station idempotently. Returns (duplicate, ride)."""
     existing = find_ride_by_hash(device_id, sha256)
     if existing:
         return True, existing
 
+    clean_kind = "station" if kind == "station" else "ride"
+    clean_label = (label or "").strip()[:120]
     ride_id = secrets.token_hex(16)
     metrics = _ride_metrics(records)
+    dist_m = 0.0 if clean_kind == "station" else metrics["distance_m"]
     uploaded_at = utcnow_iso()
     try:
         with db.transaction() as conn:
             conn.execute(
-                """INSERT INTO rides (id, device_id, filename, sha256, started_at, ended_at, duration_s,
+                """INSERT INTO rides (id, device_id, filename, kind, label, sha256, started_at, ended_at, duration_s,
                                       distance_m, sample_count, rejected_count, stats_json, uploaded_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (ride_id, device_id, filename[:200], sha256, metrics["started_at"], metrics["ended_at"],
-                 metrics["duration_s"], metrics["distance_m"], len(records), int(rejected_count),
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (ride_id, device_id, filename[:200], clean_kind, clean_label, sha256, metrics["started_at"],
+                 metrics["ended_at"], metrics["duration_s"], dist_m, len(records), int(rejected_count),
                  json.dumps(metrics["stats"]), uploaded_at),
             )
             rows = []
             for rec in records:
-                row = dict(rec)
+                row = {c: rec.get(c) for c in TELEMETRY_COLS}
+                row["device_id"] = device_id
+                row["seq"] = None
                 row["ride_id"] = ride_id
-                row["transport"] = "upload"
+                row["transport"] = rec.get("transport") or "upload"
                 row["replay"] = 1
                 rows.append(row)
             conn.executemany(_INSERT_TELEMETRY, rows)
@@ -459,8 +482,78 @@ def save_ride(device_id: str, filename: str, sha256: str, records: list[dict],
     ride = get_ride(ride_id)
     assert ride is not None
     add_log("device", "ride_upload",
-            f"Ride {filename} stored: {len(records)} samples, {metrics['distance_m']:.0f} m", device_id=device_id)
+            f"{clean_kind.capitalize()} {filename} stored: {len(records)} samples, {dist_m:.0f} m", device_id=device_id)
+    hub.publish({"type": "ride", "action": "uploaded", "device_id": device_id, "ride": ride})
     return False, ride
+
+
+def save_ride_from_live(
+    device_id: str,
+    hours: float,
+    *,
+    kind: str = "ride",
+    label: str = "",
+) -> tuple[bool, dict]:
+    """Snapshot recent live telemetry (`ride_id IS NULL`) into a stored ride or station record."""
+    cutoff = iso_ago(hours * 3600)
+    live_rows = db.query(
+        """SELECT * FROM telemetry
+           WHERE device_id = ? AND ride_id IS NULL AND ts >= ?
+           ORDER BY ts ASC, id ASC LIMIT 25000""",
+        (device_id, cutoff),
+    )
+    if not live_rows:
+        raise ValueError("No live telemetry samples found in the selected time window")
+
+    clean_kind = "station" if kind == "station" else "ride"
+    first_ts = live_rows[0]["ts"]
+    last_ts = live_rows[-1]["ts"]
+    sig = f"live:{device_id}:{clean_kind}:{first_ts}:{last_ts}:{len(live_rows)}"
+    sha256 = hashlib.sha256(sig.encode("utf-8")).hexdigest()
+
+    compact = first_ts.replace("-", "").replace(":", "").replace("T", "_")[:15]
+    filename = f"{clean_kind}_{compact}.csv"
+    records = [{**r, "transport": "snapshot"} for r in live_rows]
+    return save_ride(
+        device_id,
+        filename,
+        sha256,
+        records,
+        0,
+        kind=clean_kind,
+        label=label,
+    )
+
+
+def update_ride(
+    ride_id: str,
+    *,
+    kind: str | None = None,
+    label: str | None = None,
+) -> dict | None:
+    """Update a stored ride's mode ('ride' | 'station') and/or friendly label."""
+    cur = get_ride(ride_id)
+    if not cur:
+        return None
+    next_kind = kind if kind in ("ride", "station") else cur["kind"]
+    next_label = label.strip()[:120] if label is not None else cur["label"]
+
+    dist_m = cur["distance_m"]
+    if next_kind != cur["kind"]:
+        if next_kind == "station":
+            dist_m = 0.0
+        else:
+            rows = db.query("SELECT * FROM telemetry WHERE ride_id = ? ORDER BY ts ASC", (ride_id,))
+            dist_m = _ride_metrics(rows)["distance_m"] if rows else 0.0
+
+    db.execute(
+        "UPDATE rides SET kind = ?, label = ?, distance_m = ? WHERE id = ?",
+        (next_kind, next_label, dist_m, ride_id),
+    )
+    updated = get_ride(ride_id)
+    if updated:
+        hub.publish({"type": "ride", "action": "updated", "device_id": updated["device_id"], "ride": updated})
+    return updated
 
 
 def delete_ride(ride_id: str) -> int:
@@ -471,6 +564,7 @@ def delete_ride(ride_id: str) -> int:
         removed = conn.execute("DELETE FROM telemetry WHERE ride_id = ?", (ride_id,)).rowcount
         conn.execute("DELETE FROM rides WHERE id = ?", (ride_id,))
     add_log("server", "ride_delete", f"Deleted ride {ride_id} ({removed} samples)", device_id=ride["device_id"])
+    hub.publish({"type": "ride", "action": "deleted", "device_id": ride["device_id"], "ride_id": ride_id})
     return removed
 
 

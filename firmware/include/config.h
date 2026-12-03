@@ -63,6 +63,10 @@
 #define SDLOG_MAX_UPLOAD_BYTES (2 * 1024 * 1024)
 // Server-side hard limit (HTTP 413 above this); must match the API.
 #define SDLOG_MAX_UPLOAD_ROWS 20000
+// Active ride sampling cadence & internal flash fallback upload caps.
+#define RIDE_SAMPLE_INTERVAL_MS 2000UL
+#define FLASHLOG_MAX_UPLOAD_BYTES (512 * 1024)
+#define FLASHLOG_MAX_UPLOAD_ROWS 3500
 
 // Telemetry & buffering
 #define TELEMETRY_BUFFER_CAPACITY 180

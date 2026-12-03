@@ -273,3 +273,78 @@ def test_logs_endpoint_lists_and_clears(client):
 @pytest.mark.parametrize("path", ["/api/auth/me", "/api/auth/profile"])
 def test_session_endpoints_require_cookie(client, path):
     assert client.get(path).status_code == 401
+
+
+@pytest.mark.parametrize("path", ["/", "/overview", "/rides", "/board", "/calibration", "/logs"])
+def test_spa_routes_serve_index_and_unknown_api_404s(client, path):
+    res = client.get(path)
+    assert res.status_code == 200
+    assert "text/html" in res.headers.get("content-type", "")
+    assert client.get("/api/does-not-exist").status_code == 404
+
+
+def test_maps_status_tile_and_geocode_never_leak_key(client, monkeypatch):
+    from app import config, maps
+
+    assert client.get("/api/maps/status").status_code == 401
+    assert client.get("/api/maps/geocode", params={"lat": 54.38, "lon": 18.59}).status_code == 401
+
+    _register(client)
+    maps.reset_state()
+    monkeypatch.setattr(config, "MAPBOX_ACCESS_TOKEN", "")
+    monkeypatch.setattr(config, "GOOGLE_MAPS_API_KEY", "")
+
+    fallback = client.get("/api/maps/status")
+    assert fallback.status_code == 200
+    assert fallback.json()["provider"] == "esri-satellite"
+    assert "api.mapbox.com" not in fallback.json()["tile_url"]
+
+    demo_mb = "pk.demo-mapbox-public-token"
+    monkeypatch.setattr(config, "MAPBOX_ACCESS_TOKEN", demo_mb)
+    mb_status = client.get("/api/maps/status")
+    assert mb_status.status_code == 200
+    assert mb_status.json()["provider"] == "mapbox-satellite"
+    assert mb_status.json()["tile_url"].startswith(
+        "https://api.mapbox.com/styles/v1/mapbox/satellite-streets-v12/tiles/256/{z}/{x}/{y}@2x"
+    )
+    assert mb_status.json()["tile_url"].endswith(f"access_token={demo_mb}")
+
+    monkeypatch.setattr(
+        maps,
+        "_try_mapbox_geocode",
+        lambda lat, lon: {
+            "address": "Aleja Grunwaldzka 207, 80-266 Gdansk, Poland",
+            "short": "Aleja Grunwaldzka 207, Gdansk",
+            "city": "Gdansk",
+            "country": "Poland",
+            "provider": "mapbox",
+        },
+    )
+    geo = client.get("/api/maps/geocode", params={"lat": 54.3879, "lon": 18.5912})
+    assert geo.status_code == 200
+    assert geo.json()["short"] == "Aleja Grunwaldzka 207, Gdansk"
+    assert geo.json()["provider"] == "mapbox"
+
+    monkeypatch.setattr(config, "MAPBOX_ACCESS_TOKEN", "")
+    secret_key = "demo-google-maps-key-do-not-leak"
+    monkeypatch.setattr(config, "GOOGLE_MAPS_API_KEY", secret_key)
+    monkeypatch.setattr(maps, "_ensure_tile_session", lambda: ("sess-123", ""))
+    monkeypatch.setattr(maps, "fetch_google_tile", lambda z, x, y: (b"\xff\xd8\xff\xd9", "image/jpeg"))
+
+    active = client.get("/api/maps/status")
+    assert active.status_code == 200
+    assert active.json()["google_tiles"] is True
+    assert active.json()["tile_url"] == "/api/maps/tiles/{z}/{x}/{y}"
+    assert secret_key not in active.text
+
+    bad_zoom = client.get("/api/maps/tiles/25/0/0")
+    assert bad_zoom.status_code == 400
+    bad_coord = client.get("/api/maps/tiles/2/9/0")
+    assert bad_coord.status_code == 400
+
+    tile = client.get("/api/maps/tiles/15/18075/10455")
+    assert tile.status_code == 200
+    assert tile.headers["content-type"].startswith("image/jpeg")
+    assert tile.content == b"\xff\xd8\xff\xd9"
+
+    maps.reset_state()

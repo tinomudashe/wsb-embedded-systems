@@ -58,6 +58,7 @@ std::atomic<uint32_t> s_sendPulseSeq{0};
 std::atomic<uint32_t> s_pendingGpsBaud{0};
 std::atomic<bool> s_statusPublishNeeded{false};
 std::atomic<bool> s_forceSampleNow{false};
+std::atomic<bool> s_forceRideUpload{false};
 
 bool s_ntpConfigured = false;
 bool s_wasWifiConnected = false;
@@ -74,6 +75,7 @@ uint32_t s_mqttBackoffMs = 2000;
 uint32_t s_lastHttpConfigAttemptMs = 0;
 uint32_t s_lastHttpPostAttemptMs = 0;
 uint32_t s_lastRideUploadMs = 0;
+uint32_t s_lastRecStatusMs = 0;
 uint32_t s_httpBackoffMs = 2000;
 
 template <typename Fn>
@@ -128,8 +130,14 @@ void publishOnlineStatus() {
   doc["ldr"] = powerGetLdrRaw();
   doc["led_mode"] = powerGetLedMode();
   doc["inverted"] = uiIsDisplayInverted();
+  doc["rec_active"] = sdlogIsActive();
+  doc["rec_storage"] = sdlogStorageName();
+  doc["rec_rows"] = sdlogRecordedRows();
+  doc["rec_elapsed_s"] = sdlogElapsedSeconds();
+  doc["rec_pending"] = static_cast<uint32_t>(sdlogPendingCount());
+  doc["rec_parked"] = static_cast<uint32_t>(sdlogProblemCount());
 
-  char payload[256];
+  char payload[384];
   size_t len = serializeJson(doc, payload, sizeof(payload));
   if (len > 0) {
     bool ok = s_mqtt.publish(s_topicStatus, payload, true);
@@ -197,6 +205,27 @@ void mqttCallback(char* topic, uint8_t* payload, unsigned int length) {
       uiShowToast(uiIsDisplayInverted() ? "Display Inv: ON" : "Display Inv: OFF", 2500);
       netRequestStatusPublish();
       netLogEvent("INFO", "cmd", "Toggled display inversion");
+    } else if (strcmp(cmd, "start_ride") == 0) {
+      if (sdlogStart()) {
+        s_forceSampleNow.store(true);
+        uiShowToast("Ride REC started", 2500);
+        netLogEvent("INFO", "cmd", "Remote ride recording started");
+      } else {
+        uiShowToast("REC failed: wait for clock", 3500);
+        netLogEvent("WARN", "cmd", "Remote ride recording start failed");
+      }
+      netRequestStatusPublish();
+    } else if (strcmp(cmd, "stop_ride") == 0) {
+      bool ok = sdlogStop();
+      netRequestRideUpload();
+      uiShowToast(ok ? "Ride saved - uploading" : "Ride stopped (check logs)", 2500);
+      netLogEvent("INFO", "cmd", "Remote ride recording stopped");
+      netRequestStatusPublish();
+    } else if (strcmp(cmd, "sync_rides") == 0) {
+      netRequestRideUpload();
+      uiShowToast("Syncing queued rides...", 2500);
+      netLogEvent("INFO", "cmd", "Remote ride sync requested");
+      netRequestStatusPublish();
     } else if (strcmp(cmd, "reboot") == 0) {
       netLogEvent("INFO", "cmd", "Remote reboot requested");
       flushDeviceLogs();
@@ -774,17 +803,23 @@ void netTaskFn(void* param) {
       flushDeviceLogs();
       flushTelemetry(cred);
 
-      // Upload one finished ride CSV at most once a minute. This runs on the
-      // net task, so the UI loop keeps rendering. Live samples stay in the ring
-      // buffer during the HTTP request.
+      // Upload one finished ride CSV at most once a minute, or immediately when
+      // a ride finishes or the user triggers sync. Runs on Core 0 net task.
       uint32_t now = millis();
-      if (wifiOk && (s_lastRideUploadMs == 0 ||
-                     (now - s_lastRideUploadMs) >= SDLOG_UPLOAD_INTERVAL_MS)) {
+      bool forceRideUpload = s_forceRideUpload.exchange(false);
+      if (wifiOk && !sdlogIsActive() &&
+          (forceRideUpload || s_lastRideUploadMs == 0 ||
+           (now - s_lastRideUploadMs) >= SDLOG_UPLOAD_INTERVAL_MS)) {
         s_lastRideUploadMs = now;
         sdlogRefreshPending();
-        if (sdlogPendingCount() > 0) {
-          sdlogUploadPending();
+        if (sdlogPendingCount() > 0 && sdlogUploadPending()) {
+          s_statusPublishNeeded.store(true);
         }
+      }
+      if (sdlogIsActive() && s_mqtt.connected() &&
+          (s_lastRecStatusMs == 0 || (now - s_lastRecStatusMs) >= 5000UL)) {
+        s_lastRecStatusMs = now;
+        s_statusPublishNeeded.store(true);
       }
     }
 
@@ -889,6 +924,10 @@ bool netConsumeForceSample() {
 
 void netRequestStatusPublish() {
   s_statusPublishNeeded.store(true);
+}
+
+void netRequestRideUpload() {
+  s_forceRideUpload.store(true);
 }
 
 void netLogEvent(const char* level, const char* event, const char* detail) {

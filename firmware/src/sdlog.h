@@ -3,8 +3,8 @@
 #include <Arduino.h>
 #include "telemetry.h"
 
-// Initializes the SD bus/card and scans for pending ride CSVs. Safe to call when
-// no card is inserted (returns false).
+// Initializes SD (or internal LittleFS flash fallback) and scans for pending
+// ride CSVs. Safe to call when no card is inserted.
 bool sdlogInit();
 
 // Starts a new ride_YYYYMMDD_HHMMSS.csv file. Requires a valid UTC clock.
@@ -17,17 +17,23 @@ bool sdlogStop();
 
 bool sdlogIsActive();
 
+// Active ride storage backend ("sd", "flash", or "none") and live progress.
+const char* sdlogStorageName();
+uint32_t sdlogRecordedRows();
+uint32_t sdlogElapsedSeconds();
+bool sdlogReachedLimit();
+
 // Appends one CSV row to the active ride (no-op when not recording).
 void sdlogWriteSample(const TelemetrySample& sample);
 
-// Number of completed, not-yet-uploaded ride_*.csv files on the card (cached).
+// Number of completed, not-yet-uploaded ride_*.csv files (cached).
 size_t sdlogPendingCount();
 
 // Number of parked *.csv.big / *.csv.bad files (empty, oversized, too many rows
 // or rejected).
 size_t sdlogProblemCount();
 
-// Re-scans the card for pending/parked rides (boot, or periodically from net).
+// Re-scans storage for pending/parked rides (boot, or periodically from net).
 void sdlogRefreshPending();
 
 // POSTs one pending CSV to /api/devices/{id}/rides. On success the firmware

@@ -40,8 +40,13 @@ constexpr int TOAST_H = 26;
 
 constexpr int SYS_REC_BTN_X = 14;
 constexpr int SYS_REC_BTN_Y = 180;
-constexpr int SYS_REC_BTN_W = 140;
+constexpr int SYS_REC_BTN_W = 96;
 constexpr int SYS_REC_BTN_H = 24;
+
+constexpr int SYS_SYNC_BTN_X = 114;
+constexpr int SYS_SYNC_BTN_Y = 180;
+constexpr int SYS_SYNC_BTN_W = 78;
+constexpr int SYS_SYNC_BTN_H = 24;
 
 TFT_eSPI s_tft;
 TFT_eSprite s_statusSpr(&s_tft);
@@ -74,6 +79,8 @@ int s_lastAqiBand = -99;
 bool s_lastRecActive = false;
 size_t s_lastRecPending = 0;
 size_t s_lastRecProblems = 0;
+uint32_t s_lastRecRows = 0;
+char s_lastRecStorage = '\0';
 bool s_recUiDrawn = false;
 
 // Thread-safe onboard toast state
@@ -237,9 +244,18 @@ void drawStatusBar(const GpsReading& gps, const NetStatus& net, size_t bufferedC
   s_statusSpr.setTextColor(COL_WHITE, COL_BLUE);
   s_statusSpr.drawString(timeBuf, 218, 12);
 
-  // 6. Buffered count pill Q:n (x=272..315)
+  // 6. Active ride row counter pill (R:n) or queue pill (Q:n) (x=272..315)
   char bufTxt[12];
-  snprintf(bufTxt, sizeof(bufTxt), "Q:%u", static_cast<unsigned>(bufferedCount));
+  if (sdlogIsActive()) {
+    uint32_t rows = sdlogRecordedRows();
+    if (rows > 999) {
+      snprintf(bufTxt, sizeof(bufTxt), "R999+");
+    } else {
+      snprintf(bufTxt, sizeof(bufTxt), "R:%u", static_cast<unsigned>(rows));
+    }
+  } else {
+    snprintf(bufTxt, sizeof(bufTxt), "Q:%u", static_cast<unsigned>(bufferedCount));
+  }
   s_statusSpr.fillRoundRect(272, 3, 43, 17, 3, COL_WHITE);
   s_statusSpr.setTextDatum(MC_DATUM);
   s_statusSpr.setTextColor(COL_BLUE, COL_WHITE);
@@ -841,33 +857,47 @@ void drawSysPage(const EnvReading& env,
            powerGetBacklightDuty(), powerGetLdrRaw());
   drawSysRow(8, "Display/LDR", buf, COL_TEXT);
 
-  // microSD ride recorder control (tap the full-width button below the rows).
+  // Ride recorder controls (tap Start/Stop REC or Sync below the rows).
   bool recActive = sdlogIsActive();
   size_t pending = sdlogPendingCount();
   size_t problems = sdlogProblemCount();
+  uint32_t recRows = sdlogRecordedRows();
+  char storeChar = sdlogStorageName()[0];
   if (fullRedraw || !s_recUiDrawn || recActive != s_lastRecActive ||
-      pending != s_lastRecPending || problems != s_lastRecProblems) {
+      pending != s_lastRecPending || problems != s_lastRecProblems ||
+      recRows != s_lastRecRows || storeChar != s_lastRecStorage) {
     s_lastRecActive = recActive;
     s_lastRecPending = pending;
     s_lastRecProblems = problems;
+    s_lastRecRows = recRows;
+    s_lastRecStorage = storeChar;
     s_recUiDrawn = true;
 
     drawBlueButton(SYS_REC_BTN_X, SYS_REC_BTN_Y, SYS_REC_BTN_W, SYS_REC_BTN_H,
                    recActive ? "Stop REC" : "Start REC");
+    drawBlueButton(SYS_SYNC_BTN_X, SYS_SYNC_BTN_Y, SYS_SYNC_BTN_W, SYS_SYNC_BTN_H,
+                   "Sync");
 
-    char recBuf[40];
+    const char* stTag = (storeChar == 's') ? "SD" : ((storeChar == 'f') ? "FL" : "--");
+    char recBuf[32];
     if (recActive) {
-      snprintf(recBuf, sizeof(recBuf), "REC  %u q  %u parked",
+      uint32_t elapsed = sdlogElapsedSeconds();
+      snprintf(recBuf, sizeof(recBuf), "%s %ur %lu:%02lu",
+               stTag, static_cast<unsigned>(recRows),
+               static_cast<unsigned long>(elapsed / 60UL),
+               static_cast<unsigned long>(elapsed % 60UL));
+    } else if (problems > 0) {
+      snprintf(recBuf, sizeof(recBuf), "%s %uq %up", stTag,
                static_cast<unsigned>(pending), static_cast<unsigned>(problems));
     } else {
-      snprintf(recBuf, sizeof(recBuf), "SD log  %u q  %u parked",
-               static_cast<unsigned>(pending), static_cast<unsigned>(problems));
+      snprintf(recBuf, sizeof(recBuf), "%s %u queued", stTag,
+               static_cast<unsigned>(pending));
     }
     s_tft.setTextFont(1);
     s_tft.setTextDatum(ML_DATUM);
-    s_tft.setTextPadding(150);
+    s_tft.setTextPadding(110);
     s_tft.setTextColor(recActive ? COL_BLUE : COL_MUTED, COL_CARD, true);
-    s_tft.drawString(recBuf, 162, SYS_REC_BTN_Y + (SYS_REC_BTN_H / 2));
+    s_tft.drawString(recBuf, 198, SYS_REC_BTN_Y + (SYS_REC_BTN_H / 2));
     s_tft.setTextPadding(0);
   }
 }
@@ -1061,27 +1091,43 @@ void uiPollTouch() {
     return;
   }
 
-  // System tab [ Start REC ] / [ Stop REC ] touch button (x=14..154, y=180..204)
+  // System tab [ Start REC ] / [ Stop REC ] touch button
   if (curPage == PAGE_SYS && mappedX >= SYS_REC_BTN_X &&
       mappedX <= (SYS_REC_BTN_X + SYS_REC_BTN_W) &&
       mappedY >= SYS_REC_BTN_Y && mappedY <= (SYS_REC_BTN_Y + SYS_REC_BTN_H)) {
     if (sdlogIsActive()) {
       // The recorder itself logs a WARN when it stayed active or dropped rows.
       if (sdlogStop()) {
-        uiShowToast("SD recording stopped", 2500);
+        netRequestRideUpload();
+        uiShowToast("Ride saved - uploading", 2500);
         netLogEvent("INFO", "sd", "Ride recording stopped");
       } else {
-        uiShowToast("SD stop warning: check card & logs", 3500);
+        netRequestRideUpload();
+        uiShowToast("REC stop warning: check logs", 3500);
       }
     } else if (sdlogStart()) {
-      uiShowToast("SD recording started", 2500);
+      uiShowToast(strcmp(sdlogStorageName(), "sd") == 0
+                      ? "Recording to microSD"
+                      : "Recording to Flash",
+                  2500);
       netLogEvent("INFO", "sd", "Ride recording started");
     } else {
-      uiShowToast("SD start failed: insert card / set clock", 3500);
+      uiShowToast("REC failed: wait for clock", 3500);
       netLogEvent("WARN", "sd", "Ride recording start failed");
     }
     s_needFullPageRedraw.store(true);
     s_lastUiUpdateMs = 0;
+    netRequestStatusPublish();
+    return;
+  }
+
+  // System tab [ Sync ] touch button
+  if (curPage == PAGE_SYS && mappedX >= SYS_SYNC_BTN_X &&
+      mappedX <= (SYS_SYNC_BTN_X + SYS_SYNC_BTN_W) &&
+      mappedY >= SYS_SYNC_BTN_Y && mappedY <= (SYS_SYNC_BTN_Y + SYS_SYNC_BTN_H)) {
+    netRequestRideUpload();
+    uiShowToast("Syncing queued rides", 2500);
+    netLogEvent("INFO", "sd", "Manual ride sync tapped on board");
     netRequestStatusPublish();
     return;
   }

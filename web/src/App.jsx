@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Icon from './components/Icon';
-import WsbLogo from './components/WsbLogo';
+import TopHeader from './components/TopHeader';
+import VerticalTabsNav, { NAV_PAGES } from './components/VerticalTabsNav';
 import LoginView from './components/LoginView';
 import MetricCards from './components/MetricCards';
 import TrendChart from './components/TrendChart';
@@ -12,7 +13,6 @@ import RidesPanel from './components/RidesPanel';
 import CydBoardEmulator from './components/CydBoardEmulator';
 import ProfileModal from './components/ProfileModal';
 import RegisterDeviceModal from './components/RegisterDeviceModal';
-import { SelectField } from './components/FormControls';
 
 const LS = typeof window !== 'undefined' ? window.localStorage : null;
 
@@ -55,11 +55,25 @@ function describeCommandToast(payload, deviceId) {
       return `Opened ${unit} Wi-Fi Setup hotspot (WSB-CYD-Setup at 192.168.4.1)`;
     case 'stop_ap':
       return `Closed ${unit} Wi-Fi Setup hotspot and resumed normal Wi-Fi`;
+    case 'start_ride':
+      return `Started ride recording on ${unit} (auto-selects microSD or Flash)`;
+    case 'stop_ride':
+      return `Stopped ride recording on ${unit} — uploading track to dashboard`;
+    case 'sync_rides':
+      return `Requested immediate upload of queued ride files on ${unit}`;
     case 'reboot':
       return `Restarting ${unit} board — reconnecting in ~5 seconds`;
     default:
       return `Sent ${payload?.cmd || 'control'} update to ${unit}`;
   }
+}
+
+const VALID_ROUTES = new Set(['/', '/rides', '/board', '/calibration', '/logs']);
+
+function normalizeRoute(pathname) {
+  if (!pathname || pathname === '/overview' || pathname === '/login') return '/';
+  const trimmed = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  return VALID_ROUTES.has(trimmed) ? trimmed : '/';
 }
 
 function getInitialQrToken() {
@@ -92,12 +106,38 @@ export default function App() {
   const [pulse, setPulse] = useState(false);
   const [utcClock, setUtcClock] = useState('');
   const [toast, setToast] = useState(null);
+  const [activeRoute, setActiveRoute] = useState(() =>
+    typeof window !== 'undefined' ? normalizeRoute(window.location.pathname) : '/'
+  );
+  const [rideEventSeq, setRideEventSeq] = useState(0);
+  const [rideCount, setRideCount] = useState(null);
+  const [ridesIndex, setRidesIndex] = useState([]);
+  const [requestedRideId, setRequestedRideId] = useState(null);
+  const [selectedRideDetail, setSelectedRideDetail] = useState(null);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
 
   const deviceIdRef = useRef(deviceId);
   deviceIdRef.current = deviceId;
 
   const showToast = useCallback((msg, kind = 'ok') => {
     setToast({ msg, kind });
+  }, []);
+
+  const navigateTo = useCallback((path) => {
+    const next = normalizeRoute(path);
+    setActiveRoute(next);
+    if (typeof window !== 'undefined' && window.location.pathname !== next) {
+      window.history.pushState({}, '', next);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    function onPopState() {
+      setActiveRoute(normalizeRoute(window.location.pathname));
+    }
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   useEffect(() => {
@@ -232,6 +272,21 @@ export default function App() {
     [api]
   );
 
+  const loadRidesIndex = useCallback(
+    async (id) => {
+      if (!id) {
+        setRidesIndex([]);
+        setRideCount(null);
+        return;
+      }
+      const rows = await api(`/api/devices/${encodeURIComponent(id)}/rides?limit=50`);
+      const list = Array.isArray(rows) ? rows : [];
+      setRidesIndex(list);
+      setRideCount(list.length);
+    },
+    [api]
+  );
+
   // Load device data when deviceId changes
   useEffect(() => {
     if (authState !== 'authed' || !deviceId) return;
@@ -242,10 +297,16 @@ export default function App() {
       loadTrack(deviceId, hours),
       loadRecent(deviceId),
       loadLogs(deviceId),
+      loadRidesIndex(deviceId),
     ]).catch((e) => {
       if (e.message !== 'unauthorized') showToast(e.message, 'err');
     });
   }, [authState, deviceId]);
+
+  useEffect(() => {
+    if (authState !== 'authed' || !deviceId || !rideEventSeq) return;
+    loadRidesIndex(deviceId).catch(() => {});
+  }, [authState, deviceId, rideEventSeq, loadRidesIndex]);
 
   useEffect(() => {
     if (authState !== 'authed' || !deviceId) return;
@@ -344,6 +405,13 @@ export default function App() {
         );
       } else if (ev.type === 'log' && ev.data) {
         setLogs((prev) => [ev.data, ...prev].slice(0, 150));
+      } else if (ev.type === 'ride' && ev.device_id === activeId) {
+        setRideEventSeq((n) => n + 1);
+        if (ev.action === 'uploaded' && ev.ride) {
+          showToast(
+            `Uploaded ride ${ev.ride.filename} (${ev.ride.sample_count} samples) from ${activeId}`
+          );
+        }
       }
     }
 
@@ -543,121 +611,156 @@ export default function App() {
   }
 
   const device = detail?.device;
+  const activeTabIdx = Math.max(
+    0,
+    NAV_PAGES.findIndex((p) => p.path === activeRoute)
+  );
 
   return (
-    <>
-      <header className="topbar">
-        <WsbLogo size="md" />
+    <div className="app-frame">
+      <TopHeader
+        onNavigate={navigateTo}
+        devices={devices}
+        deviceId={deviceId}
+        onSelectDevice={(val) => {
+          setSelectedRideDetail(null);
+          setRequestedRideId(null);
+          setRideCount(null);
+          setRidesIndex([]);
+          setDeviceId(val);
+        }}
+        device={device}
+        rides={ridesIndex}
+        logs={logs}
+        liveStatus={liveStatus}
+        pulse={pulse}
+        utcClock={utcClock}
+        userLabel={profile?.full_name || user}
+        rideCount={rideCount}
+        logCount={logs.length}
+        configVersion={detail?.config?.version}
+        onSelectMetric={setMetric}
+        onSelectRideById={(rid) => setRequestedRideId(rid)}
+        onFilterLogs={(q) => setLogSearchQuery(q)}
+        onSendCommand={handleSendCommand}
+        onOpenRegister={() => setShowRegisterModal(true)}
+        onOpenProfile={() => setShowProfileModal(true)}
+        onLogout={handleLogout}
+      />
 
-        <div className="topbar-mid">
-          <SelectField
-            icon="microchip"
-            ariaLabel="Select ESP32 device"
-            value={deviceId}
-            options={devices.map((d) => ({
-              value: d.id,
-              label: d.name && d.name !== d.id ? `${d.name} (${d.id})` : d.id,
-            }))}
-            onChange={(val) => setDeviceId(val)}
-          />
-          <span className={`badge ${device?.online ? 'badge-on' : 'badge-off'}`}>
-            <Icon name={device?.online ? 'check-circle' : 'circle-xmark'} />
-            <span>{device?.online ? 'online' : 'offline'}</span>
-          </span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setShowRegisterModal(true)}
+      <div className="workspace-body">
+        <VerticalTabsNav
+          activeRoute={activeRoute}
+          onNavigate={navigateTo}
+          device={device}
+          rideCount={rideCount}
+          logCount={logs.length}
+          configVersion={detail?.config?.version}
+        />
+
+        <div className="app-main">
+          <main
+            className="container"
+            role="tabpanel"
+            id={`vertical-tabpanel-${activeTabIdx}`}
+            aria-labelledby={`vertical-tab-${activeTabIdx}`}
           >
-            Register Device
-          </button>
+          {activeRoute === '/' && (
+            <>
+              <MetricCards
+                latest={detail?.latest}
+                stats={detail?.stats_24h}
+                device={device}
+                activeMetric={metric}
+                onSelectMetric={setMetric}
+              />
+
+              <section className="grid-2">
+                <TrendChart
+                  metric={metric}
+                  hours={hours}
+                  points={seriesPoints}
+                  onMetricChange={setMetric}
+                  onHoursChange={setHours}
+                />
+
+                <InteractiveMap
+                  latest={detail?.latest}
+                  lastFix={detail?.last_fix}
+                  track={trackPoints}
+                  deviceId={deviceId}
+                />
+              </section>
+            </>
+          )}
+
+          {activeRoute === '/rides' && (
+            <>
+              <InteractiveMap
+                tall
+                latest={detail?.latest}
+                lastFix={detail?.last_fix}
+                track={trackPoints}
+                selectedRide={selectedRideDetail}
+                onClearSelectedRide={() => setSelectedRideDetail(null)}
+                deviceId={deviceId}
+              />
+
+              <RidesPanel
+                deviceId={deviceId}
+                device={device}
+                api={api}
+                onNotify={showToast}
+                onSendCommand={handleSendCommand}
+                rideEventSeq={rideEventSeq}
+                requestedRideId={requestedRideId}
+                onSelectRideDetail={setSelectedRideDetail}
+                onRidesCountChange={setRideCount}
+              />
+            </>
+          )}
+
+          {activeRoute === '/board' && (
+            <CydBoardEmulator
+              deviceId={deviceId}
+              device={device}
+              pairing={detail?.pairing}
+              latest={detail?.latest}
+              seriesPoints={seriesPoints}
+              config={detail?.config}
+              onSendCommand={handleSendCommand}
+              onSimulatePacket={handleSimulatePacket}
+              onNotify={showToast}
+            />
+          )}
+
+          {activeRoute === '/calibration' && (
+            <CalibrationPanel
+              device={device}
+              latest={detail?.latest}
+              stats={detail?.stats_24h}
+              mqtt={detail?.mqtt}
+              config={detail?.config}
+              onSaveConfig={handleSaveConfig}
+            />
+          )}
+
+          {activeRoute === '/logs' && (
+            <>
+              <RecentReadingsTable deviceId={deviceId} recent={recent} />
+
+              <LogsPanel
+                logs={logs}
+                deviceId={deviceId}
+                initialSearch={logSearchQuery}
+                onRefresh={() => loadLogs(deviceId)}
+                onClear={handleClearLogs}
+              />
+            </>
+          )}
+          </main>
         </div>
-
-        <div className="topbar-right">
-          <span
-            className={`live live-${liveStatus.mode} ${pulse ? 'pulse' : ''}`}
-            title="WebSocket connection status"
-          >
-            <i className="live-dot" />
-            <span>{liveStatus.text}</span>
-          </span>
-
-          <span className="mono muted small topbar-clock">
-            <Icon name="clock" /> {utcClock}
-          </span>
-
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setShowProfileModal(true)}
-          >
-            Profile ({profile?.full_name || user})
-          </button>
-
-          <button type="button" className="btn" onClick={handleLogout}>
-            Sign out
-          </button>
-        </div>
-      </header>
-
-      <main className="container">
-        <MetricCards
-          latest={detail?.latest}
-          stats={detail?.stats_24h}
-          device={device}
-          activeMetric={metric}
-          onSelectMetric={setMetric}
-        />
-
-        <section className="grid-2">
-          <TrendChart
-            metric={metric}
-            hours={hours}
-            points={seriesPoints}
-            onMetricChange={setMetric}
-            onHoursChange={setHours}
-          />
-
-          <InteractiveMap
-            latest={detail?.latest}
-            lastFix={detail?.last_fix}
-            track={trackPoints}
-            deviceId={deviceId}
-          />
-        </section>
-
-        <CydBoardEmulator
-          deviceId={deviceId}
-          device={device}
-          pairing={detail?.pairing}
-          latest={detail?.latest}
-          seriesPoints={seriesPoints}
-          config={detail?.config}
-          onSendCommand={handleSendCommand}
-          onSimulatePacket={handleSimulatePacket}
-          onNotify={showToast}
-        />
-
-        <CalibrationPanel
-          device={device}
-          latest={detail?.latest}
-          stats={detail?.stats_24h}
-          mqtt={detail?.mqtt}
-          config={detail?.config}
-          onSaveConfig={handleSaveConfig}
-        />
-
-        <RidesPanel deviceId={deviceId} api={api} onNotify={showToast} />
-
-        <RecentReadingsTable deviceId={deviceId} recent={recent} />
-
-        <LogsPanel
-          logs={logs}
-          deviceId={deviceId}
-          onRefresh={() => loadLogs(deviceId)}
-          onClear={handleClearLogs}
-        />
-      </main>
+      </div>
 
       {showProfileModal && (
         <ProfileModal
@@ -690,6 +793,6 @@ export default function App() {
           <span>{toast.msg}</span>
         </div>
       )}
-    </>
+    </div>
   );
 }

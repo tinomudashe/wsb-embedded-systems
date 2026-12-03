@@ -270,12 +270,36 @@ class QrRedeemRequest(BaseModel):
 
 
 class DeviceCommandRequest(BaseModel):
-    cmd: Literal["set_page", "toast", "led", "screen", "sample_now", "start_ap", "stop_ap", "reboot", "invert"]
+    cmd: Literal[
+        "set_page",
+        "toast",
+        "led",
+        "screen",
+        "sample_now",
+        "start_ap",
+        "stop_ap",
+        "start_ride",
+        "stop_ride",
+        "sync_rides",
+        "reboot",
+        "invert",
+    ]
     page: int | None = Field(default=None, ge=0, le=3)
     message: str | None = Field(default=None, max_length=60)
     mode: Literal["auto", "blue", "green", "red", "off"] | None = None
     state: Literal["wake", "dim", "off"] | None = None
     brightness: int | None = Field(default=None, ge=5, le=255)
+
+
+class SaveLiveRideRequest(BaseModel):
+    hours: float = Field(default=1.0, gt=0, le=24 * 30)
+    kind: Literal["ride", "station"] = "ride"
+    label: str = Field(default="", max_length=120)
+
+
+class RideUpdateRequest(BaseModel):
+    kind: Literal["ride", "station"] | None = None
+    label: str | None = Field(default=None, max_length=120)
 
 
 class DeviceSimulateRequest(BaseModel):

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import Icon from './Icon';
 import { SelectField } from './FormControls';
 
@@ -9,10 +9,14 @@ const LEVEL_OPTIONS = [
   { value: 'ERROR', label: 'ERROR' },
 ];
 
-export default function LogsPanel({ logs, deviceId, onRefresh, onClear }) {
+export default function LogsPanel({ logs, deviceId, initialSearch = '', onRefresh, onClear }) {
   const [sourceTab, setSourceTab] = useState('all'); // 'all' | 'device' | 'server'
   const [levelFilter, setLevelFilter] = useState('ALL');
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(initialSearch);
+
+  useEffect(() => {
+    if (initialSearch) setSearch(initialSearch);
+  }, [initialSearch]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

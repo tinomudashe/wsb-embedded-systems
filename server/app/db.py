@@ -54,18 +54,20 @@ CREATE TABLE IF NOT EXISTS device_config (
 );
 
 CREATE TABLE IF NOT EXISTS rides (
-  id           TEXT PRIMARY KEY,
-  device_id    TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-  filename     TEXT NOT NULL,
-  sha256       TEXT NOT NULL,
-  started_at   TEXT,
-  ended_at     TEXT,
-  duration_s   REAL,
-  distance_m   REAL,
-  sample_count INTEGER NOT NULL DEFAULT 0,
+  id             TEXT PRIMARY KEY,
+  device_id      TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  filename       TEXT NOT NULL,
+  kind           TEXT NOT NULL DEFAULT 'ride',
+  label          TEXT NOT NULL DEFAULT '',
+  sha256         TEXT NOT NULL,
+  started_at     TEXT,
+  ended_at       TEXT,
+  duration_s     REAL,
+  distance_m     REAL,
+  sample_count   INTEGER NOT NULL DEFAULT 0,
   rejected_count INTEGER NOT NULL DEFAULT 0,
-  stats_json   TEXT,
-  uploaded_at  TEXT NOT NULL,
+  stats_json     TEXT,
+  uploaded_at    TEXT NOT NULL,
   UNIQUE(device_id, sha256)
 );
 CREATE INDEX IF NOT EXISTS ix_rides_device_started ON rides(device_id, started_at DESC);
@@ -131,6 +133,8 @@ MIGRATIONS = [
     ("telemetry", "nc4", "ALTER TABLE telemetry ADD COLUMN nc4 REAL"),
     ("telemetry", "nc10", "ALTER TABLE telemetry ADD COLUMN nc10 REAL"),
     ("rides", "rejected_count", "ALTER TABLE rides ADD COLUMN rejected_count INTEGER NOT NULL DEFAULT 0"),
+    ("rides", "kind", "ALTER TABLE rides ADD COLUMN kind TEXT NOT NULL DEFAULT 'ride'"),
+    ("rides", "label", "ALTER TABLE rides ADD COLUMN label TEXT NOT NULL DEFAULT ''"),
 ]
 
 _lock = threading.RLock()

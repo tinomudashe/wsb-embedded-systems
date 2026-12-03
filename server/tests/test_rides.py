@@ -424,7 +424,7 @@ def test_legacy_schema_migrates_rides_columns():
     telemetry_cols = {r["name"] for r in conn.execute("PRAGMA table_info(telemetry)")}
     assert {"ride_id", "pm1", "pm2_5", "pm10", "nc0_5", "nc10"} <= telemetry_cols
     ride_cols = {r["name"] for r in conn.execute("PRAGMA table_info(rides)")}
-    assert "rejected_count" in ride_cols
+    assert {"rejected_count", "kind", "label"} <= ride_cols
     indexes = {r["name"] for r in conn.execute("PRAGMA index_list(telemetry)")}
     assert "ix_telemetry_ride_id" in indexes
     conn.close()
@@ -473,3 +473,78 @@ def test_delete_ride(client):
     assert client.get(f"/api/rides/{ride_id}").status_code == 404
     assert client.get(f"/api/devices/{device_id}/rides").json() == []
     assert client.delete("/api/rides/unknown-ride").status_code == 404
+
+
+def test_save_live_ride_and_station_modes(client):
+    device_id, _ = make_device("Live Snapshot Device")
+
+    # Empty live window -> 400
+    empty = client.post(
+        f"/api/devices/{device_id}/rides/from-live",
+        json={"hours": 1, "kind": "ride", "label": "Empty"},
+    )
+    assert empty.status_code == 400
+
+    # Insert 2 live telemetry samples separated by ~111 m
+    t1 = store.iso_ago(120)
+    t2 = store.iso_ago(60)
+    r1 = _plain_record(device_id, t1, 54.3800, 18.5900)
+    r1["seq"] = 10
+    r2 = _plain_record(device_id, t2, 54.3810, 18.5900)
+    r2["seq"] = 11
+    store.store_telemetry([r1, r2])
+
+    # Save as mobile ride
+    res_ride = client.post(
+        f"/api/devices/{device_id}/rides/from-live",
+        json={"hours": 1, "kind": "ride", "label": "Campus Loop"},
+    )
+    assert res_ride.status_code == 200, res_ride.text
+    ride = res_ride.json()["ride"]
+    assert ride["kind"] == "ride"
+    assert ride["label"] == "Campus Loop"
+    assert ride["sample_count"] == 2
+    assert ride["distance_m"] > 100.0
+
+    # Save same live window as fixed station -> distance_m is 0.0
+    res_st = client.post(
+        f"/api/devices/{device_id}/rides/from-live",
+        json={"hours": 1, "kind": "station", "label": "Lab Bench"},
+    )
+    assert res_st.status_code == 200, res_st.text
+    st = res_st.json()["ride"]
+    assert st["kind"] == "station"
+    assert st["label"] == "Lab Bench"
+    assert st["distance_m"] == 0.0
+
+    # Filter by kind
+    only_stations = client.get(f"/api/devices/{device_id}/rides?kind=station").json()
+    assert len(only_stations) == 1 and only_stations[0]["id"] == st["id"]
+
+    # PATCH station -> ride recalculates distance_m and updates label
+    patched = client.patch(
+        f"/api/rides/{st['id']}",
+        json={"kind": "ride", "label": "Converted Walk"},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["kind"] == "ride"
+    assert patched.json()["label"] == "Converted Walk"
+    assert patched.json()["distance_m"] > 100.0
+
+
+def test_browser_csv_import_and_ride_commands(client):
+    device_id, _ = make_device("Browser Import Device")
+    imported = client.post(
+        f"/api/devices/{device_id}/rides/import?kind=station&label=Courtyard+Station",
+        files={"file": ("station.csv", GOOD_CSV.encode(), "text/csv")},
+    )
+    assert imported.status_code == 200, imported.text
+    body = imported.json()
+    assert body["kind"] == "station"
+    assert body["label"] == "Courtyard Station"
+    assert body["distance_m"] == 0.0
+    assert body["samples"] == 4
+
+    for cmd in ("start_ride", "stop_ride", "sync_rides"):
+        r = client.post(f"/api/devices/{device_id}/command", json={"cmd": cmd})
+        assert r.status_code in (200, 503)

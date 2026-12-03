@@ -30,4 +30,5 @@ uint32_t netGetSendPulseSeq();
 uint32_t netConsumePendingGpsBaud();
 bool netConsumeForceSample();
 void netRequestStatusPublish();
+void netRequestRideUpload();
 void netLogEvent(const char* level, const char* event, const char* detail);

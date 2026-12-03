@@ -1,7 +1,9 @@
 #include "sdlog.h"
 
 #include <ArduinoJson.h>
+#include <FS.h>
 #include <HTTPClient.h>
+#include <LittleFS.h>
 #include <SD.h>
 #include <SPI.h>
 #include <WiFi.h>
@@ -26,16 +28,28 @@ constexpr const char* CSV_HEADER =
 constexpr size_t SDLOG_LINE_MAX = 280;
 constexpr size_t BUFFER_MAX = SDLOG_FLUSH_SAMPLES * SDLOG_LINE_MAX;
 
+enum StorageKind : uint8_t {
+  STORAGE_NONE = 0,
+  STORAGE_SD = 1,
+  STORAGE_FLASH = 2,
+};
+
 SemaphoreHandle_t s_mutex = nullptr;
 std::atomic<bool> s_active{false};
 std::atomic<bool> s_uploading{false};
 // Set while the bus is routed to the SD pins and the state mutex is released
-// (during the streaming HTTP upload). Touch code must not use SPI then.
+// (during the streaming HTTP upload on SD). Touch code skips SPI then.
 std::atomic<bool> s_busBusy{false};
 std::atomic<size_t> s_pending{0};
 std::atomic<size_t> s_problems{0};
+std::atomic<uint8_t> s_storage{STORAGE_NONE};
+std::atomic<uint32_t> s_recordedRows{0};
+std::atomic<uint32_t> s_startedMs{0};
+std::atomic<bool> s_limitReached{false};
 
-bool s_mounted = false;
+bool s_sdMounted = false;
+bool s_flashMounted = false;
+fs::FS* s_fs = nullptr;
 bool s_fileCreated = false;
 char s_path[48] = "";
 char s_buf[BUFFER_MAX];
@@ -84,9 +98,7 @@ void giveMutex() {
   if (s_mutex) xSemaphoreGive(s_mutex);
 }
 
-// The TF slot and the XPT2046 touch panel share VSPI. The card stays mounted
-// during a recording. The logger switches the pins to SD for file I/O and back
-// to touch afterwards.
+// The TF slot and the XPT2046 touch panel share VSPI. Only needed for SD.
 void busToSdLocked() {
   SPI.begin(PIN_SD_SCK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
 }
@@ -101,22 +113,49 @@ bool mountSdLocked() {
     busToTouchLocked();
     return false;
   }
-  s_mounted = true;
+  s_sdMounted = true;
   return true;
 }
 
-void releaseSdLocked() {
-  if (s_mounted) {
-    SD.end();
-    s_mounted = false;
+fs::FS* mountStorageLocked() {
+  if (s_sdMounted) {
+    s_fs = &SD;
+    s_storage.store(STORAGE_SD);
+    return s_fs;
   }
-  busToTouchLocked();
+  if (mountSdLocked()) {
+    busToTouchLocked();
+    s_fs = &SD;
+    s_storage.store(STORAGE_SD);
+    return s_fs;
+  }
+  if (s_flashMounted || LittleFS.begin(true)) {
+    s_flashMounted = true;
+    s_fs = &LittleFS;
+    s_storage.store(STORAGE_FLASH);
+    return s_fs;
+  }
+  s_fs = nullptr;
+  s_storage.store(STORAGE_NONE);
+  return nullptr;
 }
 
-void scanLocked() {
+void releaseStorageLocked() {
+  if (s_sdMounted) {
+    SD.end();
+    s_sdMounted = false;
+    busToTouchLocked();
+  }
+  if (!s_active.load()) {
+    s_fs = s_flashMounted ? static_cast<fs::FS*>(&LittleFS) : nullptr;
+  }
+}
+
+void scanLocked(fs::FS& fs) {
   size_t pending = 0;
   size_t problems = 0;
-  File dir = SD.open("/");
+  if (&fs == &SD) busToSdLocked();
+  File dir = fs.open("/");
   if (dir) {
     for (;;) {
       File entry = dir.openNextFile();
@@ -135,17 +174,19 @@ void scanLocked() {
     }
     dir.close();
   }
+  if (&fs == &SD) busToTouchLocked();
   s_pending.store(pending);
   s_problems.store(problems);
 }
 
 bool flushLocked() {
   if (s_bufLen == 0) return true;
-  if (!s_mounted && !mountSdLocked()) return false;
+  if (!s_fs && !mountStorageLocked()) return false;
   if (s_path[0] == '\0') return false;
 
-  busToSdLocked();
-  File f = SD.open(s_path, s_fileCreated ? FILE_APPEND : FILE_WRITE);
+  bool usingSd = (s_fs == &SD);
+  if (usingSd) busToSdLocked();
+  File f = s_fs->open(s_path, s_fileCreated ? FILE_APPEND : FILE_WRITE);
   bool ok = false;
   if (f) {
     if (!s_fileCreated) {
@@ -158,7 +199,7 @@ bool flushLocked() {
     ok = (written == s_bufLen);
     if (ok) s_fileCreated = true;
   }
-  busToTouchLocked();
+  if (usingSd) busToTouchLocked();
 
   if (ok) {
     s_bufLen = 0;
@@ -264,23 +305,24 @@ bool countDataRows(File& f, size_t& rows) {
   return true;
 }
 
-bool renameFileLocked(const char* path, const char* suffix) {
+bool renameFileLocked(fs::FS& fs, const char* path, const char* suffix) {
   char renamed[64];
   snprintf(renamed, sizeof(renamed), "%s%s", path, suffix);
-  return SD.rename(path, renamed);
+  return fs.rename(path, renamed);
 }
 
 // Removes uploaded *.csv.done files. The server accepted these rows, so the
-// card copy is redundant. Stops after maxRemove files to bound the time on the
-// shared SPI bus. Returns the number of files removed.
-size_t removeDoneFilesLocked(size_t maxRemove) {
+// local copy is redundant. Stops after maxRemove files to bound SPI time.
+size_t removeDoneFilesLocked(fs::FS& fs, size_t maxRemove) {
   if (maxRemove == 0) return 0;
+  bool usingSd = (&fs == &SD);
+  if (usingSd) busToSdLocked();
   size_t removed = 0;
   bool again = true;
   while (again && removed < maxRemove) {
     again = false;
     char name[64] = "";
-    File dir = SD.open("/");
+    File dir = fs.open("/");
     if (dir) {
       for (;;) {
         File entry = dir.openNextFile();
@@ -296,13 +338,13 @@ size_t removeDoneFilesLocked(size_t maxRemove) {
       dir.close();
     }
     if (!again) break;
-    if (!SD.remove(name)) {
-      // Leave it for a later pass.
+    if (!fs.remove(name)) {
       Serial.printf("[SD] could not remove uploaded %s\n", name);
       break;
     }
     ++removed;
   }
+  if (usingSd) busToTouchLocked();
   return removed;
 }
 
@@ -330,18 +372,21 @@ bool sdlogInit() {
 
   if (!takeMutex()) return false;
   bool ok = false;
-  if (mountSdLocked()) {
-    size_t removed = removeDoneFilesLocked(8);
+  fs::FS* fs = mountStorageLocked();
+  if (fs) {
+    size_t removed = removeDoneFilesLocked(*fs, 8);
     if (removed > 0) {
-      Serial.printf("[SD] pruned %u uploaded (.done) file(s) on mount\n",
+      Serial.printf("[REC] pruned %u uploaded (.done) file(s) on mount\n",
                     static_cast<unsigned>(removed));
     }
-    scanLocked();
-    releaseSdLocked();
+    scanLocked(*fs);
+    releaseStorageLocked();
     ok = true;
   }
   giveMutex();
-  Serial.printf("[SD] init %s, pending=%u parked=%u\n", ok ? "ok" : "failed",
+  Serial.printf("[REC] init %s storage=%s pending=%u parked=%u\n",
+                ok ? "ok" : "failed",
+                sdlogStorageName(),
                 static_cast<unsigned>(s_pending.load()),
                 static_cast<unsigned>(s_problems.load()));
   return ok;
@@ -352,12 +397,11 @@ void sdlogRefreshPending() {
   if (s_active.load() || s_uploading.load()) return;
   if (!sdlogBusLock(200)) return;
   if (!s_active.load() && !s_uploading.load()) {
-    if (!s_mounted && !mountSdLocked()) {
-      sdlogBusUnlock();
-      return;
+    fs::FS* fs = mountStorageLocked();
+    if (fs) {
+      scanLocked(*fs);
+      releaseStorageLocked();
     }
-    scanLocked();
-    releaseSdLocked();
   }
   sdlogBusUnlock();
 }
@@ -374,45 +418,54 @@ bool sdlogStart() {
   char path[48] = "";
   if (!makeRidePath(path, sizeof(path), now)) {
     giveMutex();
-    Serial.println("[SD] start refused: no UTC clock (NTP/GPS)");
+    Serial.println("[REC] start refused: no UTC clock (NTP/GPS)");
     return false;
   }
-  if (!s_mounted && !mountSdLocked()) {
+  fs::FS* fs = mountStorageLocked();
+  if (!fs) {
     giveMutex();
-    Serial.println("[SD] start refused: card mount failed");
+    Serial.println("[REC] start refused: no SD card or flash filesystem");
     return false;
   }
 
+  bool usingSd = (fs == &SD);
+  if (usingSd) busToSdLocked();
   // Avoid truncating a ride if start is tapped twice within the same second.
-  for (int bump = 1; bump < 6 && path[0] != '\0' && SD.exists(path); ++bump) {
+  for (int bump = 1; bump < 6 && path[0] != '\0' && fs->exists(path); ++bump) {
     if (!makeRidePath(path, sizeof(path), now + bump)) path[0] = '\0';
   }
-  if (path[0] == '\0' || SD.exists(path)) {
-    releaseSdLocked();
+  bool exists = (path[0] != '\0') && fs->exists(path);
+  if (usingSd) busToTouchLocked();
+
+  if (path[0] == '\0' || exists) {
+    releaseStorageLocked();
     giveMutex();
-    Serial.println("[SD] start refused: could not allocate a unique filename");
+    Serial.println("[REC] start refused: could not allocate a unique filename");
     return false;
   }
 
   snprintf(s_path, sizeof(s_path), "%s", path);
+  s_fs = fs;
   s_fileCreated = false;
   s_bufLen = 0;
   s_bufSamples = 0;
   s_dropped = 0;
+  s_recordedRows.store(0);
+  s_startedMs.store(millis());
+  s_limitReached.store(false);
   s_active.store(true);
-  scanLocked();               // excludes the still-empty current file
-  busToTouchLocked();         // card stays mounted until stop
+  scanLocked(*fs);  // excludes the still-empty current file
   giveMutex();
 
-  Serial.printf("[SD] recording -> %s\n", s_path);
+  Serial.printf("[REC] recording (%s) -> %s\n", sdlogStorageName(), s_path);
   return true;
 }
 
 bool sdlogStop() {
   if (!s_active.load()) return true;
   if (!sdlogBusLock(250)) {
-    Serial.println("[SD] stop failed: SD bus busy (timed out); still recording");
-    netLogEvent("WARN", "sd", "Stop REC timed out on the SD bus; still recording");
+    Serial.println("[REC] stop failed: storage bus busy; still recording");
+    netLogEvent("WARN", "sd", "Stop REC timed out on storage bus; still recording");
     return false;
   }
   if (!s_active.load()) {
@@ -422,32 +475,35 @@ bool sdlogStop() {
 
   bool ok = flushLocked();
   if (!ok && s_bufLen > 0) {
-    Serial.println("[SD] final flush failed; buffered rows were lost");
+    Serial.println("[REC] final flush failed; buffered rows were lost");
     s_dropped += s_bufSamples;
   }
   uint32_t dropped = s_dropped;
   s_active.store(false);
+  s_recordedRows.store(0);
+  s_startedMs.store(0);
+  s_limitReached.store(false);
 
-  if (s_mounted) {
-    // Do not leave a header-only/partial file behind (e.g. start/stop before
-    // the first sample, or a failed first flush).
+  if (s_fs) {
+    bool usingSd = (s_fs == &SD);
     if (s_path[0] != '\0') {
-      busToSdLocked();
-      File f = SD.open(s_path, FILE_READ);
+      if (usingSd) busToSdLocked();
+      File f = s_fs->open(s_path, FILE_READ);
       size_t size = f ? f.size() : 0;
       if (f) f.close();
       if (size <= strlen(CSV_HEADER) + 2) {
-        SD.remove(s_path);
+        s_fs->remove(s_path);
       }
+      if (usingSd) busToTouchLocked();
     }
-    scanLocked();
-    releaseSdLocked();
+    scanLocked(*s_fs);
+    releaseStorageLocked();
   }
 
-  Serial.printf("[SD] stopped %s (dropped=%lu)\n", s_path,
-                static_cast<unsigned long>(s_dropped));
+  Serial.printf("[REC] stopped %s (dropped=%lu)\n", s_path,
+                static_cast<unsigned long>(dropped));
   if (dropped > 0) {
-    netLogEvent("WARN", "sd", "Stop REC: rows were dropped (card write failed)");
+    netLogEvent("WARN", "sd", "Stop REC: rows were dropped (storage write failed)");
   }
   s_path[0] = '\0';
   s_fileCreated = false;
@@ -459,6 +515,28 @@ bool sdlogStop() {
 
 bool sdlogIsActive() {
   return s_active.load();
+}
+
+const char* sdlogStorageName() {
+  uint8_t st = s_storage.load();
+  if (st == STORAGE_SD) return "sd";
+  if (st == STORAGE_FLASH) return "flash";
+  return "none";
+}
+
+uint32_t sdlogRecordedRows() {
+  return s_active.load() ? s_recordedRows.load() : 0;
+}
+
+uint32_t sdlogElapsedSeconds() {
+  if (!s_active.load()) return 0;
+  uint32_t started = s_startedMs.load();
+  if (started == 0) return 0;
+  return (millis() - started) / 1000UL;
+}
+
+bool sdlogReachedLimit() {
+  return s_active.load() && s_limitReached.load();
 }
 
 size_t sdlogPendingCount() {
@@ -496,6 +574,13 @@ void sdlogWriteSample(const TelemetrySample& sample) {
     memcpy(s_buf + s_bufLen, line, lineLen);
     s_bufLen += lineLen;
     ++s_bufSamples;
+    uint32_t totalRows = s_recordedRows.fetch_add(1) + 1;
+    uint32_t maxRows = (s_storage.load() == STORAGE_FLASH)
+                           ? FLASHLOG_MAX_UPLOAD_ROWS
+                           : SDLOG_MAX_UPLOAD_ROWS;
+    if (totalRows >= maxRows) {
+      s_limitReached.store(true);
+    }
   } else {
     ++s_dropped;
   }
@@ -525,15 +610,19 @@ bool sdlogUploadPending() {
     giveMutex();
     return false;
   }
-  if (!s_mounted && !mountSdLocked()) {
+  fs::FS* fs = mountStorageLocked();
+  if (!fs) {
     giveMutex();
     return false;
   }
 
+  bool usingSd = (fs == &SD);
+  if (usingSd) busToSdLocked();
+
   char path[48] = "";
   char filename[48] = "";
   File file;
-  File dir = SD.open("/");
+  File dir = fs->open("/");
   if (dir) {
     for (;;) {
       File entry = dir.openNextFile();
@@ -542,7 +631,7 @@ bool sdlogUploadPending() {
         snprintf(path, sizeof(path), "/%s", baseName(entry.name()));
         snprintf(filename, sizeof(filename), "%s", baseName(entry.name()));
         entry.close();
-        file = SD.open(path, FILE_READ);
+        file = fs->open(path, FILE_READ);
         break;
       }
       entry.close();
@@ -552,8 +641,9 @@ bool sdlogUploadPending() {
 
   if (path[0] == '\0' || !file) {
     if (file) file.close();
-    scanLocked();
-    releaseSdLocked();
+    if (usingSd) busToTouchLocked();
+    scanLocked(*fs);
+    releaseStorageLocked();
     giveMutex();
     return false;
   }
@@ -562,34 +652,38 @@ bool sdlogUploadPending() {
   size_t dataRows = 0;
   if (!countDataRows(file, dataRows)) {
     file.close();
-    scanLocked();
-    releaseSdLocked();
+    if (usingSd) busToTouchLocked();
+    scanLocked(*fs);
+    releaseStorageLocked();
     giveMutex();
-    Serial.printf("[SD] could not read %s; leaving it queued\n", path);
-    netLogEvent("WARN", "sd", "Could not read ride CSV from card; will retry");
+    Serial.printf("[REC] could not read %s; leaving queued\n", path);
+    netLogEvent("WARN", "sd", "Could not read ride CSV from storage; will retry");
     return false;
   }
-  // The server returns 413 above SDLOG_MAX_UPLOAD_ROWS rows. The firmware
-  // treats 413 as permanent, so park such rides here as .csv.big. Otherwise the
-  // upload strands them in .csv.bad.
+
+  size_t maxBytes = (s_storage.load() == STORAGE_FLASH) ? FLASHLOG_MAX_UPLOAD_BYTES
+                                                        : SDLOG_MAX_UPLOAD_BYTES;
+  size_t maxRows = (s_storage.load() == STORAGE_FLASH) ? FLASHLOG_MAX_UPLOAD_ROWS
+                                                       : SDLOG_MAX_UPLOAD_ROWS;
   const char* reason = nullptr;
-  if (size == 0 || size > SDLOG_MAX_UPLOAD_BYTES) {
-    reason = "empty or larger than the upload byte limit";
+  if (size == 0 || size > maxBytes) {
+    reason = "empty or larger than upload byte limit";
   } else if (dataRows == 0) {
     reason = "header-only";
-  } else if (dataRows > SDLOG_MAX_UPLOAD_ROWS) {
-    reason = "more than the upload row limit";
+  } else if (dataRows > maxRows) {
+    reason = "more than upload row limit";
   }
   if (reason) {
     file.close();
-    bool renamed = renameFileLocked(path, ".big");
-    scanLocked();
-    releaseSdLocked();
+    bool renamed = renameFileLocked(*fs, path, ".big");
+    if (usingSd) busToTouchLocked();
+    scanLocked(*fs);
+    releaseStorageLocked();
     giveMutex();
-    Serial.printf("[SD] parked %s (%s: size=%u rows=%u; %s)\n", path, reason,
+    Serial.printf("[REC] parked %s (%s: size=%u rows=%u; %s)\n", path, reason,
                   static_cast<unsigned>(size), static_cast<unsigned>(dataRows),
                   renamed ? "renamed .big" : "rename failed");
-    if (renamed) netLogEvent("WARN", "sd", "Parked ride CSV that cannot be uploaded");
+    if (renamed) netLogEvent("WARN", "sd", "Parked ride CSV that exceeds upload limits");
     return false;
   }
 
@@ -601,8 +695,9 @@ bool sdlogUploadPending() {
   http.setReuse(false);
   if (!http.begin(client, url)) {
     file.close();
-    scanLocked();
-    releaseSdLocked();
+    if (usingSd) busToTouchLocked();
+    scanLocked(*fs);
+    releaseStorageLocked();
     giveMutex();
     return false;
   }
@@ -611,11 +706,11 @@ bool sdlogUploadPending() {
   http.addHeader("X-Device-Key", cred.device_key);
   http.addHeader("X-Filename", filename);
 
-  // Stream from the file instead of buffering it in RAM. Release the state
-  // mutex during the transfer (touch sees s_busBusy and skips SPI), then take it
-  // back for the rename and scan.
-  busToSdLocked();
-  s_busBusy.store(true);
+  // Stream directly from file instead of buffering in RAM.
+  if (usingSd) {
+    busToSdLocked();
+    s_busBusy.store(true);
+  }
   giveMutex();
   int code = http.sendRequest("POST", &file, size);
   String resp = (code > 0) ? http.getString() : "";
@@ -626,6 +721,7 @@ bool sdlogUploadPending() {
     return false;
   }
   s_busBusy.store(false);
+  if (usingSd) busToSdLocked();
 
   bool uploadOk = false;
   bool terminal = false;
@@ -643,44 +739,39 @@ bool sdlogUploadPending() {
     if (consistent) {
       uploadOk = true;
     } else {
-      Serial.printf("[SD] ride response inconsistent (%s, rows=%u): %s\n",
+      Serial.printf("[REC] ride response inconsistent (%s, rows=%u): %s\n",
                     err.c_str(), static_cast<unsigned>(dataRows), resp.c_str());
-      netLogEvent("WARN", "sd", "Ride upload response did not match CSV; will retry");
+      netLogEvent("WARN", "sd", "Ride upload response mismatch; will retry");
     }
   } else {
-    // Treat 401/403 as retryable. The firmware re-reads credentials from
-    // settings on each attempt, so re-provisioning the device recovers the ride.
     terminal = code >= 400 && code < 500 && code != 401 && code != 403 &&
                code != 408 && code != 429;
-    Serial.printf("[SD] ride upload %s failed -> %d (%s)\n", filename, code,
+    Serial.printf("[REC] ride upload %s failed -> %d (%s)\n", filename, code,
                   HTTPClient::errorToString(code).c_str());
   }
 
   if (uploadOk) {
-    // Remove the file after the server verifies the upload. The server holds the
-    // durable copy; a second copy fills the card. If removal fails, rename it to
-    // .done so the next scan or prune pass removes it.
-    if (!SD.remove(path)) {
-      if (renameFileLocked(path, ".done")) {
-        Serial.printf("[SD] uploaded %s but could not remove it; queued .done for pruning\n", path);
+    if (!fs->remove(path)) {
+      if (renameFileLocked(*fs, path, ".done")) {
+        Serial.printf("[REC] uploaded %s, queued .done for pruning\n", path);
       } else {
-        Serial.printf("[SD] uploaded %s but could not remove or rename it\n", path);
-        netLogEvent("WARN", "sd", "Uploaded ride could not be removed from the card");
+        netLogEvent("WARN", "sd", "Uploaded ride could not be removed from storage");
       }
     }
   } else if (terminal) {
-    if (renameFileLocked(path, ".bad")) {
+    if (renameFileLocked(*fs, path, ".bad")) {
       netLogEvent("WARN", "sd", "Ride CSV rejected permanently; parked as .bad");
     }
   }
 
-  size_t pruned = removeDoneFilesLocked(4);
-  scanLocked();
-  releaseSdLocked();
+  size_t pruned = removeDoneFilesLocked(*fs, 4);
+  if (usingSd) busToTouchLocked();
+  scanLocked(*fs);
+  releaseStorageLocked();
   giveMutex();
 
   if (uploadOk) {
-    Serial.printf("[SD] uploaded %s -> %d %s (removed from card, pruned=%u)\n", filename, code,
+    Serial.printf("[REC] uploaded %s -> %d %s (pruned=%u)\n", filename, code,
                   resp.c_str(), static_cast<unsigned>(pruned));
     netLogEvent("INFO", "sd", "Ride CSV uploaded to dashboard");
   }

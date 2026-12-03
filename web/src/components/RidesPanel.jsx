@@ -1,6 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icon';
+import { SelectField, SwitchField } from './FormControls';
 import { fmt } from './MetricCards';
+
+const FILTER_OPTIONS = [
+  { value: 'all', label: 'All Sessions' },
+  { value: 'ride', label: 'Mobile Rides' },
+  { value: 'station', label: 'Fixed Stations' },
+];
+
+const KIND_OPTIONS = [
+  { value: 'ride', label: 'Mobile Ride (Route Track)' },
+  { value: 'station', label: 'Fixed Station (Stationary Pin)' },
+];
+
+const WINDOW_OPTIONS = [
+  { value: '0.25', label: 'Last 15 minutes' },
+  { value: '1', label: 'Last 1 hour' },
+  { value: '6', label: 'Last 6 hours' },
+  { value: '24', label: 'Last 24 hours' },
+];
 
 function formatDuration(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(Number(seconds))) return '--';
@@ -43,82 +62,19 @@ function hasPM(stats) {
   );
 }
 
-/** SVG preview of a recorded GPS track (no map tiles or extra dependencies). */
-function TrackPreview({ track }) {
-  const points = useMemo(() => {
-    const valid = (track || []).filter((p) => p && p.lat !== null && p.lon !== null);
-    if (valid.length <= 400) return valid;
-    const step = Math.ceil(valid.length / 400);
-    const sampled = valid.filter((_, i) => i % step === 0);
-    if (sampled[sampled.length - 1] !== valid[valid.length - 1]) {
-      sampled.push(valid[valid.length - 1]);
-    }
-    return sampled;
-  }, [track]);
-
-  const fullCount = (track || []).filter((p) => p && p.lat !== null && p.lon !== null).length;
-
-  if (points.length === 0) {
-    return (
-      <div className="ride-track-empty muted small">
-        <Icon name="map-marker-track" />
-        <span>No GPS fixes in this ride</span>
-      </div>
-    );
-  }
-
-  const W = 320;
-  const H = 180;
-  const PAD = 18;
-  const midLat = (Math.min(...points.map((p) => p.lat)) + Math.max(...points.map((p) => p.lat))) / 2;
-  const lonScale = Math.cos((midLat * Math.PI) / 180) || 1e-6;
-  const xs = points.map((p) => p.lon * lonScale);
-  const ys = points.map((p) => p.lat);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minY = Math.min(...ys);
-  const maxY = Math.max(...ys);
-  const spanX = Math.max(maxX - minX, 1e-7);
-  const spanY = Math.max(maxY - minY, 1e-7);
-  // Use one scale for both axes so the track keeps its real shape.
-  const scale = Math.min((W - PAD * 2) / spanX, (H - PAD * 2) / spanY);
-  const offsetX = (W - spanX * scale) / 2;
-  const offsetY = (H - spanY * scale) / 2;
-
-  const project = (p, index) => {
-    const x = offsetX + (xs[index] - minX) * scale;
-    const y = H - offsetY - (ys[index] - minY) * scale;
-    return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
-  };
-
-  const xy = points.map(project);
-  const path = xy.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x},${y}`).join(' ');
-  const [sx, sy] = xy[0];
-  const [ex, ey] = xy[xy.length - 1];
-
-  return (
-    <svg
-      className="ride-track"
-      viewBox={`0 0 ${W} ${H}`}
-      role="img"
-      aria-label={`Recorded track with ${fullCount} GPS fixes`}
-    >
-      <rect x="0" y="0" width={W} height={H} rx="10" className="ride-track-bg" />
-      {[0.25, 0.5, 0.75].map((f) => (
-        <g key={f}>
-          <line x1={PAD} x2={W - PAD} y1={H * f} y2={H * f} className="ride-track-grid" />
-          <line x1={W * f} x2={W * f} y1={PAD} y2={H - PAD} className="ride-track-grid" />
-        </g>
-      ))}
-      {xy.length > 1 && <path d={path} className="ride-track-line" />}
-      <circle cx={sx} cy={sy} r="5" className="ride-track-start" />
-      <circle cx={ex} cy={ey} r="4" className="ride-track-end" />
-    </svg>
-  );
-}
-
-export default function RidesPanel({ deviceId, api, onNotify }) {
+export default function RidesPanel({
+  deviceId,
+  device,
+  api,
+  onNotify,
+  onSendCommand,
+  rideEventSeq = 0,
+  requestedRideId = null,
+  onSelectRideDetail,
+  onRidesCountChange,
+}) {
   const [rides, setRides] = useState([]);
+  const [kindFilter, setKindFilter] = useState('all');
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -126,23 +82,40 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
   const [detailError, setDetailError] = useState('');
   const [detailNonce, setDetailNonce] = useState(0);
   const [error, setError] = useState('');
+  const [cmdBusy, setCmdBusy] = useState(false);
+  const [savingLive, setSavingLive] = useState(false);
+  const [importingCsv, setImportingCsv] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [updatingMeta, setUpdatingMeta] = useState(false);
+  const [routeLabel, setRouteLabel] = useState('');
+
+  // Store live / CSV controls
+  const [captureKind, setCaptureKind] = useState('ride');
+  const [captureHours, setCaptureHours] = useState('1');
+  const [captureLabel, setCaptureLabel] = useState('');
+
+  // Edit label on selected session
+  const [labelDraft, setLabelDraft] = useState('');
+
   const loadSeqRef = useRef(0);
+  const fileInputRef = useRef(null);
 
   const loadRides = useCallback(
     async (preferredId) => {
       if (!deviceId) return [];
       const requestId = ++loadSeqRef.current;
-      const rows = await api(`/api/devices/${encodeURIComponent(deviceId)}/rides?limit=50`);
+      const rows = await api(`/api/devices/${encodeURIComponent(deviceId)}/rides?limit=100`);
       if (requestId !== loadSeqRef.current) return [];
       const list = Array.isArray(rows) ? rows : [];
       setRides(list);
+      onRidesCountChange?.(list.length);
       setSelectedId((prev) => {
         const wanted = preferredId || prev;
         return list.some((r) => r.id === wanted) ? wanted : list[0]?.id ?? null;
       });
       return list;
     },
-    [api, deviceId]
+    [api, deviceId, onRidesCountChange]
   );
 
   useEffect(() => {
@@ -152,6 +125,7 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
     setError('');
     setRides([]);
     setDetail(null);
+    onSelectRideDetail?.(null);
     setDetailError('');
     setSelectedId(null);
     loadRides()
@@ -167,9 +141,34 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
   }, [loadRides]);
 
   useEffect(() => {
+    if (!rideEventSeq) return;
+    loadRides().catch(() => {});
+  }, [rideEventSeq, loadRides]);
+
+  useEffect(() => {
+    if (requestedRideId && rides.some((r) => r.id === requestedRideId)) {
+      setKindFilter('all');
+      setSelectedId(requestedRideId);
+    }
+  }, [requestedRideId, rides]);
+
+  const filteredRides = useMemo(() => {
+    if (kindFilter === 'all') return rides;
+    return rides.filter((r) => (r.kind || 'ride') === kindFilter);
+  }, [rides, kindFilter]);
+
+  useEffect(() => {
+    if (!filteredRides.length) return;
+    if (!filteredRides.some((r) => r.id === selectedId)) {
+      setSelectedId(filteredRides[0].id);
+    }
+  }, [filteredRides, selectedId]);
+
+  useEffect(() => {
     let cancelled = false;
     if (!selectedId) {
       setDetail(null);
+      onSelectRideDetail?.(null);
       setDetailError('');
       return undefined;
     }
@@ -178,11 +177,16 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
     setDetail(null);
     api(`/api/rides/${encodeURIComponent(selectedId)}`)
       .then((data) => {
-        if (!cancelled) setDetail(data);
+        if (!cancelled) {
+          setDetail(data);
+          setLabelDraft(data?.label || '');
+          onSelectRideDetail?.(data);
+        }
       })
       .catch((e) => {
         if (!cancelled && e.message !== 'unauthorized') {
           setDetailError(e.message);
+          onSelectRideDetail?.(null);
         }
       })
       .finally(() => {
@@ -191,14 +195,57 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
     return () => {
       cancelled = true;
     };
-  }, [api, selectedId, detailNonce]);
+  }, [api, selectedId, detailNonce, onSelectRideDetail]);
+
+  useEffect(() => {
+    const valid = (detail?.track || []).filter((p) => p && p.lat !== null && p.lon !== null);
+    if (!valid.length) {
+      setRouteLabel('');
+      return undefined;
+    }
+    let cancelled = false;
+    const isStation = detail?.kind === 'station';
+
+    const lookup = (lat, lon) =>
+      api(`/api/maps/geocode?lat=${encodeURIComponent(lat.toFixed(5))}&lon=${encodeURIComponent(lon.toFixed(5))}`)
+        .then((res) => res?.short || '')
+        .catch(() => '');
+
+    if (isStation) {
+      const avgLat = valid.reduce((s, p) => s + p.lat, 0) / valid.length;
+      const avgLon = valid.reduce((s, p) => s + p.lon, 0) / valid.length;
+      lookup(avgLat, avgLon).then((addr) => {
+        if (!cancelled) setRouteLabel(addr || '');
+      });
+    } else {
+      const start = valid[0];
+      const end = valid[valid.length - 1];
+      const startKey = `${start.lat.toFixed(4)},${start.lon.toFixed(4)}`;
+      const endKey = `${end.lat.toFixed(4)},${end.lon.toFixed(4)}`;
+      Promise.all([
+        lookup(start.lat, start.lon),
+        startKey === endKey ? Promise.resolve('') : lookup(end.lat, end.lon),
+      ]).then(([startAddr, endAddr]) => {
+        if (cancelled) return;
+        if (startAddr && endAddr && startAddr !== endAddr) {
+          setRouteLabel(`${startAddr} → ${endAddr}`);
+        } else {
+          setRouteLabel(startAddr || endAddr || '');
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [api, detail]);
 
   async function handleRefresh() {
     setError('');
     setLoading(true);
     try {
       await loadRides();
-      onNotify?.('Ride list refreshed');
+      onNotify?.('Refreshed stored rides & stations');
     } catch (e) {
       if (e.message !== 'unauthorized') setError(e.message);
     } finally {
@@ -206,25 +253,260 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
     }
   }
 
+  async function handleRideCmd(cmd) {
+    if (!onSendCommand) return;
+    setCmdBusy(true);
+    try {
+      await onSendCommand({ cmd });
+    } catch (e) {
+      if (e.message !== 'unauthorized') onNotify?.(e.message, 'err');
+    } finally {
+      setCmdBusy(false);
+    }
+  }
+
+  async function handleSaveLiveSession(e) {
+    e.preventDefault();
+    if (!deviceId || savingLive) return;
+    setSavingLive(true);
+    setError('');
+    try {
+      const res = await api(`/api/devices/${encodeURIComponent(deviceId)}/rides/from-live`, {
+        method: 'POST',
+        body: JSON.stringify({
+          hours: parseFloat(captureHours) || 1,
+          kind: captureKind,
+          label: captureLabel.trim(),
+        }),
+      });
+      const saved = res?.ride;
+      setCaptureLabel('');
+      setKindFilter('all');
+      await loadRides(saved?.id);
+      onNotify?.(
+        res?.duplicate
+          ? `That ${captureKind} window is already stored`
+          : `Stored live ${captureKind} (${saved?.sample_count ?? 0} samples)`
+      );
+    } catch (e2) {
+      if (e2.message !== 'unauthorized') {
+        setError(e2.message);
+        onNotify?.(e2.message, 'err');
+      }
+    } finally {
+      setSavingLive(false);
+    }
+  }
+
+  async function handleImportCsvFile(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !deviceId) return;
+    setImportingCsv(true);
+    setError('');
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const qs = new URLSearchParams({
+        kind: captureKind,
+        label: captureLabel.trim(),
+      });
+      const r = await fetch(
+        `/api/devices/${encodeURIComponent(deviceId)}/rides/import?${qs.toString()}`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          body: form,
+        }
+      );
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        const msg =
+          typeof body?.detail === 'string'
+            ? body.detail
+            : body?.detail?.message || `HTTP ${r.status}`;
+        throw new Error(msg);
+      }
+      setCaptureLabel('');
+      setKindFilter('all');
+      await loadRides(body.ride_id);
+      onNotify?.(
+        body.duplicate
+          ? `${file.name} was already stored`
+          : `Imported ${file.name} as ${captureKind} (${body.samples} samples)`
+      );
+    } catch (err) {
+      setError(err.message);
+      onNotify?.(err.message, 'err');
+    } finally {
+      setImportingCsv(false);
+    }
+  }
+
+  async function handlePatchMeta(patch) {
+    if (!detail?.id || updatingMeta) return;
+    setUpdatingMeta(true);
+    try {
+      const updated = await api(`/api/rides/${encodeURIComponent(detail.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const merged = { ...detail, ...updated };
+      setDetail(merged);
+      setLabelDraft(merged.label || '');
+      onSelectRideDetail?.(merged);
+      setRides((prev) => prev.map((r) => (r.id === merged.id ? { ...r, ...updated } : r)));
+      onNotify?.('Updated stored session settings');
+    } catch (e) {
+      if (e.message !== 'unauthorized') onNotify?.(e.message, 'err');
+    } finally {
+      setUpdatingMeta(false);
+    }
+  }
+
+  async function handleDeleteSelected() {
+    if (!detail?.id || deleting) return;
+    setDeleting(true);
+    try {
+      const res = await api(`/api/rides/${encodeURIComponent(detail.id)}`, { method: 'DELETE' });
+      onNotify?.(
+        `Deleted ${detail.label || detail.filename} (${res?.deleted_samples ?? 0} samples removed)`
+      );
+      setDetail(null);
+      onSelectRideDetail?.(null);
+      setSelectedId(null);
+      await loadRides();
+    } catch (e) {
+      if (e.message !== 'unauthorized') onNotify?.(e.message, 'err');
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  const ls = device?.live_state || {};
+  const recActive = Boolean(ls.rec_active);
+  const storageLabel =
+    ls.rec_storage === 'sd'
+      ? 'microSD'
+      : ls.rec_storage === 'flash'
+        ? 'Internal Flash'
+        : 'Auto (SD / Flash)';
+
   const stats = detail?.stats || {};
-  const selectedSummary = rides.find((r) => r.id === selectedId) || null;
+  const isDetailStation = detail?.kind === 'station';
 
   return (
     <article className="card panel rides-panel">
       <header className="panel-head">
         <h2>
-          <Icon name="map-marker-track" /> Rides &amp; Recorded Tracks
+          <Icon name="map-marker-track" /> Stored Rides &amp; Station Sessions
         </h2>
-        <span className="badge">{rides.length} ride{rides.length === 1 ? '' : 's'}</span>
-        <button type="button" className="btn" onClick={handleRefresh} disabled={loading}>
-          <Icon name="rotate-right" /> Refresh
-        </button>
-        {detail && (
-          <a className="btn" href={`/api/rides/${encodeURIComponent(detail.id)}/export.csv`} download>
-            Download CSV
-          </a>
-        )}
+
+        <div className="rides-head-actions">
+          <SelectField
+            icon="table-list"
+            ariaLabel="Filter stored sessions"
+            value={kindFilter}
+            options={FILTER_OPTIONS}
+            onChange={(val) => setKindFilter(val)}
+          />
+          <span className="badge">
+            {filteredRides.length} session{filteredRides.length === 1 ? '' : 's'}
+          </span>
+          <button type="button" className="btn" onClick={handleRefresh} disabled={loading}>
+            Refresh
+          </button>
+        </div>
       </header>
+
+      {/* Regrouped 2-Card Controls: ESP32 Hardware Recorder + Live/CSV Session Storage */}
+      <div className="rides-control-grid">
+        {onSendCommand && (
+          <section className="rides-ctrl-card">
+            <div className="rides-ctrl-head">
+              <strong>ESP32 Hardware Recorder ({deviceId})</strong>
+              <span className="mono muted small">
+                {recActive
+                  ? `REC · ${storageLabel} · ${ls.rec_rows ?? 0} rows`
+                  : `Standby · ${storageLabel} · ${ls.rec_pending ?? 0} queued`}
+              </span>
+            </div>
+
+            <div className="rides-hw-row">
+              <SwitchField
+                checked={recActive}
+                onChange={(enable) => handleRideCmd(enable ? 'start_ride' : 'stop_ride')}
+                label={recActive ? 'Recording on ESP32 (toggle off to upload)' : 'Record on ESP32 (2s GPS & Sensors)'}
+              />
+              <button
+                type="button"
+                className="btn"
+                disabled={cmdBusy || recActive}
+                onClick={() => handleRideCmd('sync_rides')}
+              >
+                Sync Queued
+              </button>
+            </div>
+          </section>
+        )}
+
+        <form className="rides-ctrl-card" onSubmit={handleSaveLiveSession}>
+          <div className="rides-ctrl-head">
+            <strong>Store Session (Ride or Fixed Station)</strong>
+            <span className="muted small">Save live MQTT stream or import CSV</span>
+          </div>
+
+          <div className="rides-capture-selects">
+            <SelectField
+              icon="map-marker-track"
+              ariaLabel="Select session mode"
+              value={captureKind}
+              options={KIND_OPTIONS}
+              onChange={(val) => setCaptureKind(val)}
+            />
+            <SelectField
+              icon="clock"
+              ariaLabel="Select live telemetry time window"
+              value={captureHours}
+              options={WINDOW_OPTIONS}
+              onChange={(val) => setCaptureHours(val)}
+            />
+          </div>
+
+          <div className="rides-capture-actions">
+            <input
+              type="text"
+              className="flex-1"
+              maxLength={80}
+              placeholder={
+                captureKind === 'station'
+                  ? 'Label (e.g. Lab Bench Station)'
+                  : 'Label (e.g. Morning Campus Loop)'
+              }
+              value={captureLabel}
+              onChange={(e) => setCaptureLabel(e.target.value)}
+            />
+            <button type="submit" className="btn" disabled={savingLive}>
+              {savingLive ? 'Storing…' : 'Store Live'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={importingCsv}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {importingCsv ? 'Importing…' : 'Import CSV'}
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".csv,text/csv"
+              hidden
+              onChange={handleImportCsvFile}
+            />
+          </div>
+        </form>
+      </div>
 
       {error && (
         <div className="form-error" role="alert">
@@ -234,22 +516,23 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
 
       {loading && rides.length === 0 ? (
         <div className="rides-empty muted">
-          <span className="spinner-dot" /> Loading recorded rides…
+          <span className="spinner-dot" /> Loading stored sessions…
         </div>
-      ) : rides.length === 0 ? (
+      ) : filteredRides.length === 0 ? (
         <div className="rides-empty">
           <Icon name="map-marker-track" />
-          <strong>No rides recorded yet</strong>
+          <strong>No stored {kindFilter === 'all' ? 'sessions' : `${kindFilter}s`} yet</strong>
           <p className="muted small">
-            Insert a microSD card and tap <b>Start REC</b> on the ESP32 System tab. Once the device
-            uploads the CSV, the ride, its track and PM statistics appear here.
+            Use <b>Store Live</b> above to snapshot recent MQTT telemetry as a Ride or Fixed
+            Station, import a CSV file, or toggle <b>Record on ESP32</b>.
           </p>
         </div>
       ) : (
         <div className="rides-layout">
-          <div className="ride-list" role="list" aria-label="Recorded rides">
-            {rides.map((ride) => {
+          <div className="ride-list" role="list" aria-label="Stored rides and stations">
+            {filteredRides.map((ride) => {
               const active = ride.id === selectedId;
+              const isStation = ride.kind === 'station';
               return (
                 <button
                   type="button"
@@ -261,8 +544,10 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
                 >
                   <div className="ride-item-head">
                     <span className="ride-item-title">
-                      <strong>{formatDate(ride.started_at)}</strong>
-                      {active && <span className="badge">Selected</span>}
+                      <span className={`session-kind-pill ${isStation ? 'station' : 'ride'}`}>
+                        {isStation ? 'Station' : 'Ride'}
+                      </span>
+                      <strong>{ride.label || formatDate(ride.started_at)}</strong>
                     </span>
                     <span className="muted small mono ride-item-file">{ride.filename}</span>
                   </div>
@@ -272,8 +557,12 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
                       <strong>{formatDuration(ride.duration_s)}</strong>
                     </span>
                     <span>
-                      <small>Distance</small>
-                      <strong>{formatDistance(ride.distance_m)}</strong>
+                      <small>{isStation ? 'Temp / AQI' : 'Distance'}</small>
+                      <strong>
+                        {isStation
+                          ? `${metric(ride.stats, 'temp_c', 'avg')}°C · ${metric(ride.stats, 'aqi', 'avg', 0)}`
+                          : formatDistance(ride.distance_m)}
+                      </strong>
                     </span>
                     <span>
                       <small>Samples</small>
@@ -281,10 +570,8 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
                     </span>
                     {hasPM(ride.stats) && (
                       <span>
-                        <small>PM2.5 avg / max</small>
-                        <strong>
-                          {metric(ride.stats, 'pm2_5', 'avg')} / {metric(ride.stats, 'pm2_5', 'max')}
-                        </strong>
+                        <small>PM2.5 avg</small>
+                        <strong>{metric(ride.stats, 'pm2_5', 'avg')}</strong>
                       </span>
                     )}
                   </div>
@@ -296,79 +583,119 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
           <div className="ride-detail">
             {detailLoading ? (
               <div className="rides-empty muted">
-                <span className="spinner-dot" /> Loading ride track…
+                <span className="spinner-dot" /> Loading session statistics…
               </div>
             ) : detailError ? (
               <div className="rides-empty">
                 <Icon name="triangle-warning" />
-                <strong>Could not load this ride</strong>
+                <strong>Could not load this session</strong>
                 <p className="muted small">{detailError}</p>
                 <button type="button" className="btn" onClick={() => setDetailNonce((n) => n + 1)}>
-                  <Icon name="rotate-right" /> Retry
+                  Retry
                 </button>
               </div>
             ) : !detail ? (
               <div className="rides-empty muted">
                 <Icon name="map-marker-track" />
-                <span>Select a ride to see its track and statistics.</span>
+                <span>Select a stored ride or station on the left to inspect its telemetry.</span>
               </div>
             ) : (
               <>
                 <div className="ride-detail-head">
                   <div>
-                    <h3>{selectedSummary?.filename || detail.filename}</h3>
+                    <div className="ride-detail-title-row">
+                      <span className={`session-kind-pill ${isDetailStation ? 'station' : 'ride'}`}>
+                        {isDetailStation ? 'Fixed Station' : 'Mobile Ride'}
+                      </span>
+                      <h3>{detail.label || detail.filename}</h3>
+                    </div>
                     <p className="muted small">
                       {formatDate(detail.started_at)} → {formatDate(detail.ended_at)} ·{' '}
                       {detail.device_id}
                     </p>
+                    {routeLabel && (
+                      <p className="ride-route-address small">
+                        <Icon name="marker" />
+                        <span>{routeLabel}</span>
+                      </p>
+                    )}
                   </div>
-                  <a
-                    className="btn"
-                    href={`/api/rides/${encodeURIComponent(detail.id)}/export.csv`}
-                    download
-                  >
-                    Export CSV
-                  </a>
+
+                  <div className="cyd-action-row">
+                    <a
+                      className="btn"
+                      href={`/api/rides/${encodeURIComponent(detail.id)}/export.csv`}
+                      download
+                    >
+                      Export CSV
+                    </a>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={deleting}
+                      onClick={handleDeleteSelected}
+                    >
+                      {deleting ? 'Deleting…' : 'Delete'}
+                    </button>
+                  </div>
                 </div>
 
-                <TrackPreview track={detail.track} />
+                {/* Session Mode & Label Editor */}
+                <div className="ride-meta-bar">
+                  <SelectField
+                    icon="settings-sliders"
+                    ariaLabel="Change session mode"
+                    value={detail.kind || 'ride'}
+                    options={KIND_OPTIONS}
+                    onChange={(nextKind) => handlePatchMeta({ kind: nextKind })}
+                  />
+                  <form
+                    className="ride-label-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handlePatchMeta({ label: labelDraft });
+                    }}
+                  >
+                    <input
+                      type="text"
+                      maxLength={120}
+                      placeholder="Set a custom session title…"
+                      value={labelDraft}
+                      onChange={(e) => setLabelDraft(e.target.value)}
+                    />
+                    <button
+                      type="submit"
+                      className="btn"
+                      disabled={updatingMeta || labelDraft === (detail.label || '')}
+                    >
+                      Save Label
+                    </button>
+                  </form>
+                </div>
 
                 <div className="ride-stats-grid">
                   <div>
-                    <span className="muted small">Distance</span>
-                    <strong>{formatDistance(detail.distance_m)}</strong>
+                    <span className="muted small">{isDetailStation ? 'Mode' : 'Distance'}</span>
+                    <strong>
+                      {isDetailStation ? 'Stationary' : formatDistance(detail.distance_m)}
+                    </strong>
                   </div>
                   <div>
                     <span className="muted small">Duration</span>
                     <strong>{formatDuration(detail.duration_s)}</strong>
                   </div>
                   <div>
-                    <span className="muted small">Samples / fixes</span>
+                    <span className="muted small">Samples / GPS fixes</span>
                     <strong>
                       {detail.sample_count ?? '--'} / {stats.fixes ?? '--'}
                     </strong>
                   </div>
-                  {hasPM(stats) && (
-                    <>
-                      <div>
-                        <span className="muted small">PM2.5 avg</span>
-                        <strong>{metric(stats, 'pm2_5', 'avg')} µg/m³</strong>
-                      </div>
-                      <div>
-                        <span className="muted small">PM2.5 max</span>
-                        <strong>{metric(stats, 'pm2_5', 'max')} µg/m³</strong>
-                      </div>
-                      <div>
-                        <span className="muted small">PM10 avg / max</span>
-                        <strong>
-                          {metric(stats, 'pm10', 'avg')} / {metric(stats, 'pm10', 'max')} µg/m³
-                        </strong>
-                      </div>
-                    </>
-                  )}
                   <div>
-                    <span className="muted small">Temp avg</span>
-                    <strong>{metric(stats, 'temp_c', 'avg')} °C</strong>
+                    <span className="muted small">Temp avg (min..max)</span>
+                    <strong>
+                      {metric(stats, 'temp_c', 'avg')} °C ({metric(stats, 'temp_c', 'min')}..
+                      {metric(stats, 'temp_c', 'max')})
+                    </strong>
                   </div>
                   <div>
                     <span className="muted small">Humidity avg</span>
@@ -379,22 +706,32 @@ export default function RidesPanel({ deviceId, api, onNotify }) {
                     <strong>{metric(stats, 'pressure_hpa', 'avg')} hPa</strong>
                   </div>
                   <div>
-                    <span className="muted small">AQI avg</span>
-                    <strong>{metric(stats, 'aqi', 'avg', 0)}</strong>
+                    <span className="muted small">AQI avg / max</span>
+                    <strong>
+                      {metric(stats, 'aqi', 'avg', 0)} / {metric(stats, 'aqi', 'max', 0)}
+                    </strong>
                   </div>
+                  {hasPM(stats) && (
+                    <>
+                      <div>
+                        <span className="muted small">PM2.5 avg / max</span>
+                        <strong>
+                          {metric(stats, 'pm2_5', 'avg')} / {metric(stats, 'pm2_5', 'max')} µg/m³
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="muted small">PM10 avg / max</span>
+                        <strong>
+                          {metric(stats, 'pm10', 'avg')} / {metric(stats, 'pm10', 'max')} µg/m³
+                        </strong>
+                      </div>
+                    </>
+                  )}
                 </div>
 
-                {!hasPM(stats) && (
-                  <p className="muted small ride-pm-empty">
-                    No particulate-matter data was recorded for this ride. PM fields appear once an
-                    SPS30-class sensor is fitted and its columns are filled on the SD card.
-                  </p>
-                )}
-
                 <p className="muted small ride-detail-foot">
-                  <Icon name="clock" /> Uploaded {formatDate(detail.uploaded_at)} ·{' '}
-                  {detail.track?.length || 0} track points
-                  {detail.config?.version ? ` · current device config v${detail.config.version}` : ''}
+                  <Icon name="clock" /> Stored {formatDate(detail.uploaded_at)} ·{' '}
+                  {detail.track?.length || 0} GPS points shown on the satellite map above
                 </p>
               </>
             )}

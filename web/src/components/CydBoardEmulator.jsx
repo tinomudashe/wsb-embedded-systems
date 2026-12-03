@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icon';
-import { NumberField, SwitchField } from './FormControls';
+import { NumberField, SelectField, SwitchField } from './FormControls';
 import { formatDuration } from './CalibrationPanel';
 import { aqiCategory, fmt } from './MetricCards';
 import CydThreeView from './CydThreeView';
@@ -15,10 +15,60 @@ const LED_OPTIONS = [
   { key: 'off', label: 'Off' },
 ];
 const SCREEN_OPTIONS = [
-  { key: 'wake', label: 'Wake (Active)' },
+  { key: 'wake', label: 'Wake' },
   { key: 'dim', label: 'Dim (10%)' },
-  { key: 'off', label: 'Sleep (Off)' },
+  { key: 'off', label: 'Sleep' },
 ];
+
+const VIEW_STYLE_OPTIONS = [
+  { value: '3d', label: 'Interactive 3D (Three.js)' },
+  { value: 'flat', label: 'Flat 2D PCB View' },
+];
+
+const DRAWER_CATEGORY_OPTIONS = [
+  { value: 'screen', label: 'Screen, Backlight & RGB LED' },
+  { value: 'recorder', label: 'Ride Recorder & Sensors' },
+  { value: 'system', label: 'System, Wi-Fi AP & USB Serial' },
+  { value: 'simulate', label: 'Simulate & Inject Telemetry' },
+];
+
+const SCREEN_TAB_OPTIONS = [
+  { value: 0, label: '0 · Environment (Temp, RH, hPa, AQI)' },
+  { value: 1, label: '1 · GPS Fix & Coordinates' },
+  { value: 2, label: '2 · QR Pairing & Wi-Fi Setup' },
+  { value: 3, label: '3 · System Info & Ride Recorder' },
+];
+
+const SCREEN_POWER_OPTIONS = [
+  { value: 'wake', label: 'Wake — Active (100% Backlight)' },
+  { value: 'dim', label: 'Dim — Power Save (10%)' },
+  { value: 'off', label: 'Sleep — Screen Off' },
+];
+
+const LED_SELECT_OPTIONS = [
+  { value: 'auto', label: 'Auto Status (Default)' },
+  { value: 'blue', label: 'Solid Merito Blue' },
+  { value: 'green', label: 'Solid Green' },
+  { value: 'red', label: 'Solid Red' },
+  { value: 'off', label: 'LED Off' },
+];
+
+const SIM_PRESET_OPTIONS = [
+  { value: 'custom', label: 'Custom Manual Values' },
+  { value: 'campus', label: 'WSB Merito Gdańsk Campus (22.4 °C, AQI 28)' },
+  { value: 'ride', label: 'Outdoor Cycling Route (17.2 °C, 9 Sats)' },
+  { value: 'voc_alert', label: 'High VOC / Poor Air Alert (29.0 °C, AQI 185)' },
+  { value: 'indoor', label: 'Indoor Lab Bench (24.1 °C, Weak Signal)' },
+];
+
+const SIM_PRESETS = {
+  campus: { temp_c: 22.4, humidity: 46.0, pressure_hpa: 1014.2, aqi: 28, lat: 54.3879, lon: 18.5912, sats: 8, hdop: 0.9, rssi: -54, ldr: 680 },
+  ride: { temp_c: 17.2, humidity: 58.0, pressure_hpa: 1011.8, aqi: 36, lat: 54.3757, lon: 18.5989, sats: 10, hdop: 0.8, rssi: -63, ldr: 1450 },
+  voc_alert: { temp_c: 29.0, humidity: 64.5, pressure_hpa: 1004.5, aqi: 185, lat: 54.3879, lon: 18.5912, sats: 6, hdop: 1.4, rssi: -61, ldr: 420 },
+  indoor: { temp_c: 24.1, humidity: 41.0, pressure_hpa: 1012.6, aqi: 44, lat: 54.3879, lon: 18.5912, sats: 4, hdop: 2.3, rssi: -81, ldr: 290 },
+};
+
+const LS = typeof window !== 'undefined' ? window.localStorage : null;
 
 /**
  * Deterministic visual QR matrix generator (25x25 Version 2 layout with finder patterns,
@@ -93,16 +143,21 @@ export default function CydBoardEmulator({
   onNotify,
 }) {
   const [viewStyle, setViewStyle] = useState('3d'); // '3d' | 'flat'
-  const [controlTab, setControlTab] = useState('remote'); // 'remote' | 'impersonate'
+  const [drawerOpen, setDrawerOpen] = useState(() => LS?.getItem('wsb.cydDrawerOpen') === '1');
+  const [drawerTab, setDrawerTab] = useState('screen'); // 'screen' | 'recorder' | 'system' | 'simulate'
   const [page, setPage] = useState(0);
   const [apPreview, setApPreview] = useState(false);
   const [screenState, setScreenState] = useState('active'); // 'active' | 'dim' | 'off'
   const [ledMode, setLedMode] = useState('auto'); // 'auto' | 'blue' | 'green' | 'red' | 'off'
   const [ledBlink, setLedBlink] = useState(false);
+  const [inverted, setInverted] = useState(true);
+  const [recActive, setRecActive] = useState(false);
   const [tftToast, setTftToast] = useState('');
   const [toastInput, setToastInput] = useState('WSB Merito Lab Check');
 
   // Impersonation state
+  const [simPreset, setSimPreset] = useState('custom');
+  const [simPreview, setSimPreview] = useState(true);
   const [autoStream, setAutoStream] = useState(false);
   const [sim, setSim] = useState({
     temp_c: 25.4,
@@ -135,6 +190,12 @@ export default function CydBoardEmulator({
     }
     if (typeof ls.led_mode === 'string') {
       setLedMode(ls.led_mode);
+    }
+    if (typeof ls.inverted === 'boolean') {
+      setInverted(ls.inverted);
+    }
+    if (typeof ls.rec_active === 'boolean') {
+      setRecActive(ls.rec_active);
     }
   }, [device?.live_state]);
 
@@ -181,9 +242,22 @@ export default function CydBoardEmulator({
     return () => clearInterval(id);
   }, [autoStream, deviceId, sim, page]);
 
+  useEffect(() => {
+    LS?.setItem('wsb.cydDrawerOpen', drawerOpen ? '1' : '0');
+  }, [drawerOpen]);
+
+  useEffect(() => {
+    if (!drawerOpen) return undefined;
+    function onKeyDown(e) {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [drawerOpen]);
+
   // Active data displayed on the virtual 320x240 TFT screen
   const activeData = useMemo(() => {
-    const useSim = controlTab === 'impersonate';
+    const useSim = (drawerOpen && drawerTab === 'simulate' && simPreview) || autoStream;
     const temp = useSim ? Number(sim.temp_c) : latest?.temp_c;
     const hum = useSim ? Number(sim.humidity) : latest?.humidity;
     const pres = useSim ? Number(sim.pressure_hpa) : latest?.pressure_hpa;
@@ -216,8 +290,12 @@ export default function CydBoardEmulator({
       buffered: latest?.buffered ?? 0,
       ldr: useSim ? Number(sim.ldr) : (device?.live_state?.ldr ?? 580),
       backlight: device?.live_state?.backlight ?? config?.display_brightness ?? 200,
+      recActive,
+      recStorage: device?.live_state?.rec_storage || 'sd',
+      recRows: device?.live_state?.rec_rows ?? 0,
+      recPending: device?.live_state?.rec_pending ?? 0,
     };
-  }, [controlTab, sim, latest, config, device]);
+  }, [drawerOpen, drawerTab, simPreview, autoStream, sim, latest, config, device, recActive]);
 
   const qrText = apPreview
     ? 'WIFI:T:WPA;S:WSB-CYD-Setup;P:merito2026;;'
@@ -281,6 +359,17 @@ export default function CydBoardEmulator({
   async function handleScreenChange(nextState) {
     setScreenState(nextState === 'wake' ? 'active' : nextState);
     await onSendCommand({ cmd: 'screen', state: nextState });
+  }
+
+  async function handleToggleRideRec() {
+    const next = !recActive;
+    setRecActive(next);
+    setTftToast(next ? 'Ride REC started' : 'Ride saved - uploading');
+    try {
+      await onSendCommand({ cmd: next ? 'start_ride' : 'stop_ride' });
+    } catch {
+      // ignore if offline
+    }
   }
 
   async function handleSendSimPacket() {
@@ -357,9 +446,9 @@ export default function CydBoardEmulator({
     if (ledMode === 'green') return 'led-green';
     if (ledMode === 'blue' || ledBlink) return 'led-blue';
     if (apPreview) return 'led-blue';
-    if (!device?.online && controlTab !== 'impersonate') return 'led-red';
+    if (!device?.online && !(drawerOpen && drawerTab === 'simulate') && !autoStream) return 'led-red';
     return 'led-blue';
-  }, [ledMode, ledBlink, apPreview, device?.online, controlTab]);
+  }, [ledMode, ledBlink, apPreview, device?.online, drawerOpen, drawerTab, autoStream]);
 
   // Render the 320x240 TFT Screen DOM
   const tftScreen = (
@@ -583,9 +672,23 @@ export default function CydBoardEmulator({
               <strong className="cyd-blue-text">BME280 | GPS:OK</strong>
             </div>
             <div className="cyd-sys-row">
-              <span>Display/LDR</span>
-              <strong>BL:{activeData.backlight} LDR:{activeData.ldr}</strong>
+              <span>Ride REC ({activeData.recStorage})</span>
+              <strong className={activeData.recActive ? 'cyd-blue-text' : ''}>
+                {activeData.recActive
+                  ? `REC ${activeData.recRows} rows`
+                  : `${activeData.recPending} queued`}
+              </strong>
             </div>
+            <button
+              type="button"
+              className="cyd-tft-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleToggleRideRec();
+              }}
+            >
+              {activeData.recActive ? 'Stop REC & Upload' : 'Start REC'}
+            </button>
           </div>
         )}
       </div>
@@ -610,49 +713,31 @@ export default function CydBoardEmulator({
   );
 
   return (
-    <article className="card panel">
+    <article className="card panel cyd-board-panel">
       <header className="panel-head">
         <h2>
-          <Icon name="display-code" /> ESP32-2432S028R Visual Digital Twin &amp; Board Controller
+          <Icon name="display-code" /> ESP32-2432S028R Visual Digital Twin
         </h2>
 
-        <div className="seg" role="tablist" aria-label="Hardware mockup style">
-          <button
-            type="button"
-            className={viewStyle === '3d' ? 'active' : ''}
-            onClick={() => setViewStyle('3d')}
-          >
-            Interactive 3D (Three.js)
-          </button>
-          <button
-            type="button"
-            className={viewStyle === 'flat' ? 'active' : ''}
-            onClick={() => setViewStyle('flat')}
-          >
-            Flat 2D PCB View
-          </button>
-        </div>
+        <div className="cyd-head-actions">
+          <SelectField
+            icon="display-code"
+            ariaLabel="Select hardware mockup view"
+            value={viewStyle}
+            options={VIEW_STYLE_OPTIONS}
+            onChange={(val) => setViewStyle(val)}
+          />
 
-        <div className="seg" role="tablist" aria-label="Control mode">
-          <button
-            type="button"
-            className={controlTab === 'remote' ? 'active' : ''}
-            onClick={() => setControlTab('remote')}
-          >
-            Remote Control Board
-          </button>
-          <button
-            type="button"
-            className={controlTab === 'impersonate' ? 'active' : ''}
-            onClick={() => setControlTab('impersonate')}
-          >
-            Impersonate / Simulate
-          </button>
+          <SwitchField
+            checked={drawerOpen}
+            onChange={(open) => setDrawerOpen(open)}
+            label="Board Controls"
+          />
         </div>
       </header>
 
-      <div className="cyd-twin-layout">
-        {/* Left: Visual CYD Hardware Mockup */}
+      <div className={`cyd-split-shell ${drawerOpen ? 'drawer-open' : ''}`}>
+        {/* Main Stage: Full-Width 3D or 2D CYD Hardware Mockup */}
         <div className="cyd-stage-wrap">
           {viewStyle === 'flat' ? (
             <div className="cyd-pcb-board">
@@ -692,6 +777,7 @@ export default function CydBoardEmulator({
                 setApPreview(next);
                 onSendCommand({ cmd: next ? 'start_ap' : 'stop_ap' }).catch(() => {});
               }}
+              onToggleRideRec={handleToggleRideRec}
               onWakeScreen={() => handleScreenChange('wake')}
               onPressBootButton={() => {
                 const next = (page + 1) % 4;
@@ -721,115 +807,158 @@ export default function CydBoardEmulator({
           </p>
         </div>
 
-        {/* Right: Structured Remote Control OR Impersonator Controls */}
-        <div className="cyd-control-dock">
-          {controlTab === 'remote' ? (
-            <div className="cyd-dock-section">
-              <div className="cyd-dock-intro">
-                <div>
-                  <h3>Live Physical Board Remote Control ({deviceId})</h3>
-                  <p className="muted small">
-                    Commands are dispatched immediately over MQTT (<code>wsb/devices/{deviceId}/cmd</code>) to your connected ESP32 CYD.
-                  </p>
-                </div>
+        {/* Docked Right Control Drawer (4 Regrouped Tabs) */}
+        {drawerOpen && (
+          <aside
+            id="cyd-controls-drawer"
+            className="cyd-right-drawer"
+            aria-label="Board remote controls and simulator"
+          >
+            <div className="cyd-drawer-head">
+              <div className="cyd-drawer-title">
+                <h3>Board Controls</h3>
+                <span className="mono muted small">
+                  {deviceId} · {device?.online ? 'MQTT online' : 'offline'}
+                </span>
               </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setDrawerOpen(false)}
+              >
+                Close
+              </button>
+            </div>
 
-              {/* Section 1: Display & Screen Navigation */}
-              <section className="cyd-control-group">
-                <div className="cyd-group-head">
-                  <h4>
-                    <Icon name="display-code" /> Display &amp; Screen Navigation
-                  </h4>
-                  <span className="mono muted small">320×240 ILI9341 TFT</span>
-                </div>
+            <div className="cyd-drawer-cat">
+              <span className="cfg-label">Control Group</span>
+              <SelectField
+                icon="settings-sliders"
+                ariaLabel="Select board control group"
+                value={drawerTab}
+                options={DRAWER_CATEGORY_OPTIONS}
+                onChange={(val) => setDrawerTab(val)}
+              />
+            </div>
 
-                <div className="cyd-group-grid">
+            <div className="cyd-drawer-body">
+              {/* Tab 1: Screen & LED */}
+              {drawerTab === 'screen' && (
+                <div className="cyd-drawer-pane">
                   <div className="cfg-field">
-                    <span className="cfg-label">Onboard Screen Tab</span>
-                    <div className="seg seg-grid-4">
-                      {PAGE_TITLES.map((title, idx) => (
-                        <button
-                          key={title}
-                          type="button"
-                          className={page === idx ? 'active' : ''}
-                          onClick={() => handleSelectTab(idx)}
-                        >
-                          {title}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="cfg-field">
-                    <span className="cfg-label">Backlight &amp; Power Mode</span>
-                    <div className="seg seg-grid-3">
-                      {SCREEN_OPTIONS.map((s) => (
-                        <button
-                          key={s.key}
-                          type="button"
-                          className={
-                            (s.key === 'wake' && screenState === 'active') || screenState === s.key
-                              ? 'active'
-                              : ''
-                          }
-                          onClick={() => handleScreenChange(s.key)}
-                        >
-                          {s.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <form className="cfg-field" onSubmit={handleRemoteToast}>
-                  <span className="cfg-label">On-Screen Banner Message</span>
-                  <div className="pw-row">
-                    <input
-                      type="text"
-                      className="flex-1"
-                      maxLength={42}
-                      value={toastInput}
-                      onChange={(e) => setToastInput(e.target.value)}
-                      placeholder="Type a message to display on the ESP32 screen"
+                    <span className="cfg-label">Onboard Screen Page</span>
+                    <SelectField
+                      icon="display-code"
+                      ariaLabel="Select onboard screen tab"
+                      value={page}
+                      options={SCREEN_TAB_OPTIONS}
+                      onChange={(val) => handleSelectTab(Number(val))}
                     />
-                    <button type="submit" className="btn">
-                      Display on Screen
-                    </button>
                   </div>
-                </form>
-              </section>
 
-              {/* Section 2: RGB Status LED & Sensor Sampling */}
-              <section className="cyd-control-group">
-                <div className="cyd-group-head">
-                  <h4>
-                    <Icon name="bulb" /> RGB Status LED &amp; Sensor Sampling
-                  </h4>
-                  <span className="mono muted small">GPIO 4 / 16 / 17 &amp; I2C</span>
-                </div>
+                  <div className="cfg-field">
+                    <span className="cfg-label">Backlight Power Mode</span>
+                    <SelectField
+                      icon="bulb"
+                      ariaLabel="Select backlight power mode"
+                      value={screenState === 'active' ? 'wake' : screenState}
+                      options={SCREEN_POWER_OPTIONS}
+                      onChange={(val) => handleScreenChange(val)}
+                    />
+                  </div>
 
-                <div className="cfg-field">
-                  <span className="cfg-label">Onboard 5050 RGB LED Color Mode</span>
-                  <div className="seg seg-grid-5">
-                    {LED_OPTIONS.map((m) => (
-                      <button
-                        key={m.key}
-                        type="button"
-                        className={ledMode === m.key ? 'active' : ''}
-                        onClick={() => handleLedChange(m.key)}
-                      >
-                        {m.label}
+                  <div className="cfg-field">
+                    <span className="cfg-label">5050 RGB Status LED</span>
+                    <SelectField
+                      icon="bulb"
+                      ariaLabel="Select RGB status LED color"
+                      value={ledMode}
+                      options={LED_SELECT_OPTIONS}
+                      onChange={(val) => handleLedChange(val)}
+                    />
+                  </div>
+
+                  <div className="cyd-toggle-list">
+                    <SwitchField
+                      checked={screenState !== 'off'}
+                      onChange={(awake) => handleScreenChange(awake ? 'wake' : 'off')}
+                      label="Screen Backlight Awake"
+                    />
+                    <SwitchField
+                      checked={inverted}
+                      onChange={(nextInv) => {
+                        setInverted(nextInv);
+                        setTftToast('Display color polarity flipped');
+                        onSendCommand({ cmd: 'invert' });
+                      }}
+                      label="Inverted TFT Color Polarity"
+                    />
+                  </div>
+
+                  <form className="cfg-field" onSubmit={handleRemoteToast}>
+                    <span className="cfg-label">On-Screen Banner Message</span>
+                    <div className="pw-row">
+                      <input
+                        type="text"
+                        className="flex-1"
+                        maxLength={42}
+                        value={toastInput}
+                        onChange={(e) => setToastInput(e.target.value)}
+                        placeholder="Message for ESP32 screen"
+                      />
+                      <button type="submit" className="btn">
+                        Send
                       </button>
-                    ))}
-                  </div>
+                    </div>
+                  </form>
                 </div>
+              )}
 
-                <div className="cfg-field">
-                  <span className="cfg-label">Immediate Sensor &amp; Display Actions</span>
-                  <div className="cyd-btn-grid-2">
+              {/* Tab 2: Recorder & Sensors */}
+              {drawerTab === 'recorder' && (
+                <div className="cyd-drawer-pane">
+                  <div className="cyd-rec-summary">
+                    <div>
+                      <span className="muted small">Storage</span>
+                      <strong className="mono">{String(activeData.recStorage || 'sd').toUpperCase()}</strong>
+                    </div>
+                    <div>
+                      <span className="muted small">State</span>
+                      <strong>{activeData.recActive ? `REC (${activeData.recRows})` : 'Idle'}</strong>
+                    </div>
+                    <div>
+                      <span className="muted small">Queued</span>
+                      <strong className="mono">{activeData.recPending}</strong>
+                    </div>
+                  </div>
+
+                  <div className="cyd-toggle-list">
+                    <SwitchField
+                      checked={recActive}
+                      onChange={(enable) => {
+                        setRecActive(enable);
+                        setTftToast(enable ? 'Ride REC started' : 'Ride saved - uploading');
+                        onSendCommand({ cmd: enable ? 'start_ride' : 'stop_ride' });
+                      }}
+                      label="Active Ride Recording (2s GPS & Sensors)"
+                    />
+                  </div>
+
+                  <div className="cfg-field">
+                    <span className="cfg-label">Sync &amp; Sensor Polling</span>
                     <button
                       type="button"
-                      className="btn"
+                      className="btn cyd-full-btn"
+                      onClick={() => {
+                        setTftToast('Syncing queued rides...');
+                        onSendCommand({ cmd: 'sync_rides' });
+                      }}
+                    >
+                      Sync Queued Rides
+                    </button>
+                    <button
+                      type="button"
+                      className="btn cyd-full-btn"
                       onClick={() => {
                         setTftToast('Reading BME280 + GPS sensors now...');
                         onSendCommand({ cmd: 'sample_now' });
@@ -837,220 +966,232 @@ export default function CydBoardEmulator({
                     >
                       Read Sensors Now
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Tab 3: System & Serial */}
+              {drawerTab === 'system' && (
+                <div className="cyd-drawer-pane">
+                  <div className="cyd-toggle-list">
+                    <SwitchField
+                      checked={apPreview}
+                      onChange={(next) => {
+                        setApPreview(next);
+                        if (next) setPage(2);
+                        setTftToast(
+                          next
+                            ? 'Wi-Fi Setup AP active (192.168.4.1)'
+                            : 'Closed Wi-Fi Setup AP'
+                        );
+                        onSendCommand({ cmd: next ? 'start_ap' : 'stop_ap' });
+                      }}
+                      label="Wi-Fi Setup Hotspot (192.168.4.1)"
+                    />
+                    <SwitchField
+                      checked={usbConnected}
+                      onChange={() => handleToggleUsbSerial()}
+                      label="USB Serial Monitor (115200 baud)"
+                    />
+                  </div>
+
+                  {usbConnected && (
+                    <div className="cyd-usb-console mono small">
+                      {usbLogs.length === 0
+                        ? 'Listening on USB Serial (115200 baud)...'
+                        : usbLogs.map((l, i) => <div key={i}>{l}</div>)}
+                    </div>
+                  )}
+
+                  <div className="cfg-field">
+                    <span className="cfg-label">Hardware Reset</span>
                     <button
                       type="button"
-                      className="btn"
+                      className="btn cyd-full-btn"
                       onClick={() => {
-                        setTftToast('Display color polarity flipped');
-                        onSendCommand({ cmd: 'invert' });
+                        setTftToast('Restarting ESP32 firmware...');
+                        onSendCommand({ cmd: 'reboot' });
                       }}
                     >
-                      Flip Screen Polarity
+                      Restart ESP32 Board
                     </button>
                   </div>
                 </div>
-              </section>
+              )}
 
-              {/* Section 3: Connectivity, USB Serial & System Power */}
-              <section className="cyd-control-group">
-                <div className="cyd-group-head">
-                  <h4>
-                    <Icon name="settings-sliders" /> Connectivity, USB Serial &amp; System Power
-                  </h4>
-                  <span className="mono muted small">Wi-Fi SoftAP · CH340C 115200b</span>
-                </div>
-
-                <div className="cyd-btn-grid-3">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      const next = !apPreview;
-                      setApPreview(next);
-                      setPage(2);
-                      setTftToast(
-                        next
-                          ? 'Wi-Fi Setup AP active (192.168.4.1)'
-                          : 'Closed Wi-Fi Setup AP'
-                      );
-                      onSendCommand({ cmd: next ? 'start_ap' : 'stop_ap' });
-                    }}
-                  >
-                    {apPreview ? 'Close Wi-Fi Setup AP' : 'Open Wi-Fi Setup AP'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={handleToggleUsbSerial}
-                  >
-                    {usbConnected ? 'Disconnect USB Serial' : 'Connect USB Serial'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setTftToast('Restarting ESP32 firmware...');
-                      onSendCommand({ cmd: 'reboot' });
-                    }}
-                  >
-                    Restart ESP32 Board
-                  </button>
-                </div>
-
-                {usbConnected && (
-                  <div className="cyd-usb-console mono small">
-                    {usbLogs.length === 0
-                      ? 'Listening on USB Serial (115200 baud)...'
-                      : usbLogs.map((l, i) => <div key={i}>{l}</div>)}
+              {/* Tab 4: Simulate / Impersonate */}
+              {drawerTab === 'simulate' && (
+                <div className="cyd-drawer-pane">
+                  <div className="cfg-field">
+                    <span className="cfg-label">Scenario Preset</span>
+                    <SelectField
+                      icon="chart-line-up"
+                      ariaLabel="Select simulation scenario preset"
+                      value={simPreset}
+                      options={SIM_PRESET_OPTIONS}
+                      onChange={(presetKey) => {
+                        setSimPreset(presetKey);
+                        if (SIM_PRESETS[presetKey]) {
+                          setSim((prev) => ({ ...prev, ...SIM_PRESETS[presetKey] }));
+                        }
+                      }}
+                    />
                   </div>
-                )}
-              </section>
+
+                  <div className="cyd-toggle-list">
+                    <SwitchField
+                      checked={simPreview}
+                      onChange={(v) => setSimPreview(v)}
+                      label="Live Preview on 3D TFT Screen"
+                    />
+                    <SwitchField
+                      checked={autoStream}
+                      onChange={(enabled) => {
+                        setAutoStream(enabled);
+                        onNotify?.(
+                          enabled
+                            ? `Started streaming simulated readings every 5 seconds for ${deviceId}`
+                            : `Stopped automatic simulated stream for ${deviceId}`
+                        );
+                      }}
+                      label="Auto-stream Every 5 Seconds"
+                    />
+                  </div>
+
+                  <div className="cfg-field">
+                    <span className="cfg-label">Environment Sensors</span>
+                    <div className="cyd-sim-grid-2">
+                      <div>
+                        <small className="muted">Temp (°C)</small>
+                        <NumberField
+                          value={sim.temp_c}
+                          min={-20}
+                          max={60}
+                          step={0.5}
+                          unit="°C"
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, temp_c: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">Humidity (%)</small>
+                        <NumberField
+                          value={sim.humidity}
+                          min={0}
+                          max={100}
+                          step={1}
+                          unit="%"
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, humidity: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">Pressure (hPa)</small>
+                        <NumberField
+                          value={sim.pressure_hpa}
+                          min={880}
+                          max={1080}
+                          step={0.5}
+                          unit="hPa"
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, pressure_hpa: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">AQI (0–500)</small>
+                        <NumberField
+                          value={sim.aqi}
+                          min={0}
+                          max={500}
+                          step={5}
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, aqi: v }));
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="cfg-field">
+                    <span className="cfg-label">GPS, Wi-Fi &amp; Light</span>
+                    <div className="cyd-sim-grid-2">
+                      <div>
+                        <small className="muted">Latitude</small>
+                        <NumberField
+                          value={sim.lat}
+                          min={-90}
+                          max={90}
+                          step={0.0005}
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, lat: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">Longitude</small>
+                        <NumberField
+                          value={sim.lon}
+                          min={-180}
+                          max={180}
+                          step={0.0005}
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, lon: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">RSSI (dBm)</small>
+                        <NumberField
+                          value={sim.rssi}
+                          min={-105}
+                          max={-25}
+                          step={2}
+                          unit="dBm"
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, rssi: v }));
+                          }}
+                        />
+                      </div>
+                      <div>
+                        <small className="muted">Light (LDR)</small>
+                        <NumberField
+                          value={sim.ldr}
+                          min={0}
+                          max={4095}
+                          step={100}
+                          onChange={(v) => {
+                            setSimPreset('custom');
+                            setSim((p) => ({ ...p, ldr: v }));
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="cyd-sim-footer">
+                    <button
+                      type="button"
+                      className="btn cyd-full-btn"
+                      onClick={handleSendSimPacket}
+                    >
+                      Publish Simulated Reading
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="cyd-dock-section">
-              <div className="cyd-dock-intro">
-                <div>
-                  <h3>Impersonate Board &amp; Inject Telemetry ({deviceId})</h3>
-                  <p className="muted small">
-                    Adjust virtual sensor and GPS readings below to test how both the onboard TFT and the cloud dashboard respond.
-                  </p>
-                </div>
-              </div>
-
-              {/* Section 1: Environmental Sensor Values */}
-              <section className="cyd-control-group">
-                <div className="cyd-group-head">
-                  <h4>
-                    <Icon name="temperature-high" /> Environmental Sensor Readings
-                  </h4>
-                  <span className="mono muted small">BME280 · ENS160</span>
-                </div>
-
-                <div className="cfg-grid">
-                  <div className="cfg-field">
-                    <span className="cfg-label">Simulated Temperature (°C)</span>
-                    <NumberField
-                      value={sim.temp_c}
-                      min={-20}
-                      max={60}
-                      step={0.5}
-                      unit="°C"
-                      onChange={(v) => setSim((p) => ({ ...p, temp_c: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">Simulated Humidity (%RH)</span>
-                    <NumberField
-                      value={sim.humidity}
-                      min={0}
-                      max={100}
-                      step={1}
-                      unit="%"
-                      onChange={(v) => setSim((p) => ({ ...p, humidity: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">Simulated Pressure (hPa)</span>
-                    <NumberField
-                      value={sim.pressure_hpa}
-                      min={880}
-                      max={1080}
-                      step={0.5}
-                      unit="hPa"
-                      onChange={(v) => setSim((p) => ({ ...p, pressure_hpa: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">Simulated Air Quality Index (0–500)</span>
-                    <NumberField
-                      value={sim.aqi}
-                      min={0}
-                      max={500}
-                      step={5}
-                      onChange={(v) => setSim((p) => ({ ...p, aqi: v }))}
-                    />
-                  </div>
-                </div>
-              </section>
-
-              {/* Section 2: GPS Coordinates, Radio Link & Light Sensor */}
-              <section className="cyd-control-group">
-                <div className="cyd-group-head">
-                  <h4>
-                    <Icon name="marker" /> GPS Coordinates, Radio Link &amp; Ambient Light
-                  </h4>
-                  <span className="mono muted small">UART2 GPS · Wi-Fi · LDR</span>
-                </div>
-
-                <div className="cfg-grid">
-                  <div className="cfg-field">
-                    <span className="cfg-label">GPS Latitude</span>
-                    <NumberField
-                      value={sim.lat}
-                      min={-90}
-                      max={90}
-                      step={0.0005}
-                      onChange={(v) => setSim((p) => ({ ...p, lat: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">GPS Longitude</span>
-                    <NumberField
-                      value={sim.lon}
-                      min={-180}
-                      max={180}
-                      step={0.0005}
-                      onChange={(v) => setSim((p) => ({ ...p, lon: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">Wi-Fi Signal RSSI (dBm)</span>
-                    <NumberField
-                      value={sim.rssi}
-                      min={-105}
-                      max={-25}
-                      step={2}
-                      unit="dBm"
-                      onChange={(v) => setSim((p) => ({ ...p, rssi: v }))}
-                    />
-                  </div>
-                  <div className="cfg-field">
-                    <span className="cfg-label">LDR Ambient Light (0–4095)</span>
-                    <NumberField
-                      value={sim.ldr}
-                      min={0}
-                      max={4095}
-                      step={100}
-                      onChange={(v) => setSim((p) => ({ ...p, ldr: v }))}
-                    />
-                  </div>
-                </div>
-
-                <div className="cyd-sim-footer">
-                  <SwitchField
-                    checked={autoStream}
-                    onChange={(enabled) => {
-                      setAutoStream(enabled);
-                      onNotify?.(
-                        enabled
-                          ? `Started streaming simulated readings every 5 seconds for ${deviceId}`
-                          : `Stopped automatic simulated stream for ${deviceId}`
-                      );
-                    }}
-                    label="Auto-stream simulated readings every 5 seconds"
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={handleSendSimPacket}
-                  >
-                    Publish Simulated Reading
-                  </button>
-                </div>
-              </section>
-            </div>
-          )}
-        </div>
+          </aside>
+        )}
       </div>
     </article>
   );

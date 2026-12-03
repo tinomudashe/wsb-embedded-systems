@@ -63,7 +63,12 @@ void setup() {
   uiSplashStep(true, splashBuf);
 
   bool sdOk = sdlogInit();
-  uiSplashStep(sdOk, sdOk ? "Storage: microSD ready" : "Storage: no SD card");
+  const char* storageLabel = "Storage: unavailable";
+  if (sdOk) {
+    storageLabel = (strcmp(sdlogStorageName(), "sd") == 0) ? "Storage: microSD ready"
+                                                           : "Storage: Flash fallback";
+  }
+  uiSplashStep(sdOk, storageLabel);
 
   telemetryInit();
   netInit();
@@ -139,9 +144,12 @@ void loop() {
   EnvReading env = sensorsGetReading();
   GpsReading gps = gpsGetReading();
 
-  // Periodic or remotely triggered telemetry capture (keeps buffering in AP mode too)
+  // Periodic or remotely triggered telemetry capture (2s cadence during rides)
   uint32_t now = millis();
   uint32_t intervalMs = static_cast<uint32_t>(cfg.telemetry_interval_s) * 1000UL;
+  if (sdlogIsActive() && intervalMs > RIDE_SAMPLE_INTERVAL_MS) {
+    intervalMs = RIDE_SAMPLE_INTERVAL_MS;
+  }
   bool forceSample = netConsumeForceSample();
   if (forceSample || (now - s_lastSampleMs) >= intervalMs) {
     s_lastSampleMs = now;
@@ -156,6 +164,12 @@ void loop() {
                                                   ntpOk, ntpEpochMs, canSendLive);
     telemetryBufferPush(sample);
     sdlogWriteSample(sample);
+    if (sdlogReachedLimit()) {
+      sdlogStop();
+      netRequestRideUpload();
+      uiShowToast("Ride max length saved", 3000);
+      netRequestStatusPublish();
+    }
     Serial.printf("[TLM] Queued seq=%u ts_src=%u replay=%d buf=%u\n",
                   sample.seq, sample.ts_source, sample.replay ? 1 : 0,
                   static_cast<unsigned>(telemetryBufferCount()));

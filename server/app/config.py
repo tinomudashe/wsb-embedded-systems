@@ -34,3 +34,9 @@ OFFLINE_AFTER_SEC = int(os.environ.get("OFFLINE_AFTER_SEC", "90"))
 # Login brute-force protection
 LOGIN_MAX_ATTEMPTS = int(os.environ.get("LOGIN_MAX_ATTEMPTS", "8"))
 LOGIN_WINDOW_SEC = int(os.environ.get("LOGIN_WINDOW_SEC", "900"))
+
+# Optional Mapbox public token (pk.*) for Mapbox Satellite Streets + Geocoding v6
+MAPBOX_ACCESS_TOKEN = os.environ.get("MAPBOX_ACCESS_TOKEN", "").strip()
+
+# Optional Google Maps Platform key (Map Tiles API + Places/Geocoding, server-side only)
+GOOGLE_MAPS_API_KEY = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()

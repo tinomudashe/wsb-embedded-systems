@@ -1,11 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { SelectField } from './FormControls';
 import { aqiCategory, fmt } from './MetricCards';
 import { formatDuration } from './CalibrationPanel';
 
 const PAGE_LABELS = ['Env', 'GPS', 'QR/Wi-Fi', 'System'];
 const LED_CYCLE = ['auto', 'blue', 'green', 'red', 'off'];
+const CAMERA_PRESET_OPTIONS = [
+  { value: 'angled', label: 'Camera: 3D Angled View' },
+  { value: 'front', label: 'Camera: Front 1:1 Screen' },
+  { value: 'back', label: 'Camera: Back PCB (Ports, LED & Buttons)' },
+];
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -398,20 +404,39 @@ function paintTftCanvas(
       ['Uptime', formatDuration(activeData.uptime_ms), '#09090b'],
       ['Free Heap', `${(activeData.heap / 1024).toFixed(1)} KB (Q:${activeData.buffered})`, '#09090b'],
       ['Sensors', 'BME280 | GPS:OK', '#0066ff'],
-      ['Display / LDR', `BL:${activeData.backlight}  LDR:${activeData.ldr}`, '#52525b'],
     ];
     rows.forEach(([k, v, col], idx) => {
-      const ry = 46 + idx * 22;
-      ctx.font = '10.5px Roboto, sans-serif';
+      const ry = 43 + idx * 21;
+      ctx.font = '10px Roboto, sans-serif';
       ctx.fillStyle = '#52525b';
       ctx.textAlign = 'left';
       ctx.fillText(k, 16, ry);
 
-      ctx.font = 'bold 10.5px "Roboto Mono", monospace';
+      ctx.font = 'bold 10px "Roboto Mono", monospace';
       ctx.fillStyle = col;
       ctx.textAlign = 'right';
       ctx.fillText(v, 304, ry);
     });
+
+    const isRec = Boolean(activeData.recActive);
+    ctx.fillStyle = '#0066ff';
+    roundRect(ctx, 14, 176, 118, 24, 4);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 10.5px "Google Sans", Roboto, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(isRec ? 'Stop REC' : 'Start REC', 73, 188);
+
+    ctx.textAlign = 'right';
+    ctx.font = 'bold 10px "Roboto Mono", monospace';
+    ctx.fillStyle = isRec ? '#0066ff' : '#52525b';
+    ctx.fillText(
+      isRec
+        ? `REC ${activeData.recRows ?? 0}r (${activeData.recStorage || 'sd'})`
+        : `${activeData.recStorage || 'sd'} · ${activeData.recPending ?? 0}q`,
+      304,
+      188
+    );
   }
 
   if (tftToast) {
@@ -474,6 +499,7 @@ export default function CydThreeView({
   sparkPoints,
   onSelectTab,
   onToggleAp,
+  onToggleRideRec,
   onWakeScreen,
   onPressBootButton,
   onPressResetButton,
@@ -497,6 +523,7 @@ export default function CydThreeView({
   const callbacksRef = useRef({
     onSelectTab,
     onToggleAp,
+    onToggleRideRec,
     onWakeScreen,
     onPressBootButton,
     onPressResetButton,
@@ -508,6 +535,7 @@ export default function CydThreeView({
   callbacksRef.current = {
     onSelectTab,
     onToggleAp,
+    onToggleRideRec,
     onWakeScreen,
     onPressBootButton,
     onPressResetButton,
@@ -521,14 +549,22 @@ export default function CydThreeView({
     const container = mountRef.current;
     if (!container) return;
 
-    const width = container.clientWidth || 460;
-    const height = 355;
+    const width = container.clientWidth || 680;
+    const height = container.clientHeight || 500;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#f4f4f5');
 
-    const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 100);
-    camera.position.set(1.8, -2.5, 8.2);
+    function computeResponsiveFov(aspect) {
+      const baseFov = 35;
+      if (aspect >= 1.68) return baseFov;
+      const rad = THREE.MathUtils.degToRad(baseFov / 2);
+      return THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(rad) * (1.68 / Math.max(aspect, 0.72))));
+    }
+
+    const initAspect = width / height;
+    const camera = new THREE.PerspectiveCamera(computeResponsiveFov(initAspect), initAspect, 0.1, 100);
+    camera.position.set(1.6, -2.2, 8.1);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -962,6 +998,10 @@ export default function CydThreeView({
           cb.onToggleAp && cb.onToggleAp();
           return;
         }
+        if (cb.page === 3 && tx >= 12 && tx <= 140 && ty >= 172 && ty <= 205) {
+          cb.onToggleRideRec && cb.onToggleRideRec();
+          return;
+        }
         if (ty < 170) {
           const next = tx < 160 ? (cb.page + 3) % 4 : (cb.page + 1) % 4;
           cb.onSelectTab && cb.onSelectTab(next);
@@ -984,15 +1024,25 @@ export default function CydThreeView({
 
     function handleResize() {
       if (!container) return;
-      const w = container.clientWidth || 460;
-      camera.aspect = w / height;
+      const w = container.clientWidth || 680;
+      const h = container.clientHeight || 500;
+      const aspect = w / h;
+      camera.aspect = aspect;
+      camera.fov = computeResponsiveFov(aspect);
       camera.updateProjectionMatrix();
-      renderer.setSize(w, height);
+      renderer.setSize(w, h);
+    }
+
+    let resizeObs = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObs = new ResizeObserver(() => handleResize());
+      resizeObs.observe(container);
     }
     window.addEventListener('resize', handleResize);
 
     return () => {
       cancelAnimationFrame(animId);
+      if (resizeObs) resizeObs.disconnect();
       window.removeEventListener('resize', handleResize);
       domEl.removeEventListener('pointermove', onPointerMove);
       domEl.removeEventListener('pointerdown', onPointerDown);
@@ -1091,29 +1141,13 @@ export default function CydThreeView({
   return (
     <div className="cyd-three-wrap">
       <div className="cyd-three-toolbar">
-        <div className="seg">
-          <button
-            type="button"
-            className={camPreset === 'angled' ? 'active' : ''}
-            onClick={() => applyCameraPreset('angled')}
-          >
-            3D Front
-          </button>
-          <button
-            type="button"
-            className={camPreset === 'front' ? 'active' : ''}
-            onClick={() => applyCameraPreset('front')}
-          >
-            Front 1:1
-          </button>
-          <button
-            type="button"
-            className={camPreset === 'back' ? 'active' : ''}
-            onClick={() => applyCameraPreset('back')}
-          >
-            Back PCB (Ports, LED &amp; Buttons)
-          </button>
-        </div>
+        <SelectField
+          icon="display-code"
+          ariaLabel="Select 3D camera angle"
+          value={camPreset}
+          options={CAMERA_PRESET_OPTIONS}
+          onChange={(val) => applyCameraPreset(val)}
+        />
         <span className="muted small">
           {hoverHint || 'Drag to rotate 360° · Click Screen, Back RGB LED, RST or BOOT buttons'}
         </span>
