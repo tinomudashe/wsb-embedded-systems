@@ -40,6 +40,10 @@ export function describeOffset(north, east) {
  * `value` holds gps_consent, gps_offset_enabled, gps_offset_north_m, gps_offset_east_m.
  * `showConsent` hides the consent dropdown inside the consent modal (it uses buttons).
  */
+export function GpsPrivacyControlsBody({ value, onChange }) {
+  return <GpsPrivacyControls value={value} onChange={onChange} showConsent={false} />;
+}
+
 export default function GpsPrivacyControls({ value, onChange, showConsent = true }) {
   const enabled = !!value.gps_offset_enabled;
   const north = value.gps_offset_north_m ?? 0;

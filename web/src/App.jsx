@@ -15,7 +15,6 @@ import ProfileModal from './components/ProfileModal';
 import GpsConsentModal from './components/GpsConsentModal';
 import { describeOffset } from './components/GpsPrivacyControls';
 import RegisterDeviceModal from './components/RegisterDeviceModal';
-import FirmwareBluetoothPanel from './components/FirmwareBluetoothPanel';
 import { WsbBleClient } from './lib/bleClient';
 
 const LS = typeof window !== 'undefined' ? window.localStorage : null;
@@ -907,31 +906,25 @@ export default function App() {
           )}
 
           {activeRoute === '/calibration' && (
-            <>
-              <CalibrationPanel
-                device={device}
-                latest={detail?.latest}
-                stats={detail?.stats_24h}
-                mqtt={detail?.mqtt}
-                config={detail?.config}
-                onSaveConfig={handleSaveConfig}
-              />
-
-              <FirmwareBluetoothPanel
-                device={device}
-                deviceId={deviceId}
-                api={api}
-                bleState={bleState}
-                onConnectBle={handleConnectBle}
-                onDisconnectBle={handleDisconnectBle}
-                onToggleBleRelay={(v) => setBleState((prev) => ({ ...prev, relayToServer: v }))}
-                onProvisionWifiBle={handleProvisionWifiBle}
-                onFlashFirmwareBle={handleFlashFirmwareBle}
-                onSyncRidesBle={handleSyncRidesBle}
-                onSendCommand={handleSendCommand}
-                onNotify={showToast}
-              />
-            </>
+            <CalibrationPanel
+              device={device}
+              deviceId={deviceId}
+              latest={detail?.latest}
+              stats={detail?.stats_24h}
+              mqtt={detail?.mqtt}
+              config={detail?.config}
+              onSaveConfig={handleSaveConfig}
+              api={api}
+              bleState={bleState}
+              onConnectBle={handleConnectBle}
+              onDisconnectBle={handleDisconnectBle}
+              onToggleBleRelay={(v) => setBleState((prev) => ({ ...prev, relayToServer: v }))}
+              onProvisionWifiBle={handleProvisionWifiBle}
+              onFlashFirmwareBle={handleFlashFirmwareBle}
+              onSyncRidesBle={handleSyncRidesBle}
+              onSendCommand={handleSendCommand}
+              onNotify={showToast}
+            />
           )}
 
           {activeRoute === '/logs' && (
@@ -976,6 +969,7 @@ export default function App() {
           onClose={() => setShowRegisterModal(false)}
           onRegisterDevice={handleRegisterDevice}
           onClaimDevice={handleClaimDevice}
+          onConnectBle={handleConnectBle}
         />
       )}
 

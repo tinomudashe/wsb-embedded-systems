@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import Icon from './Icon';
-import GpsPrivacyControls from './GpsPrivacyControls';
+import { GpsPrivacyControlsBody } from './GpsPrivacyControls';
 
 export default function GpsConsentModal({ device, onSave, onDismiss }) {
+  const [step, setStep] = useState(1); // 1 = Allow GPS?, 2 = Exact vs Offset
   const [form, setForm] = useState({
     gps_offset_enabled: false,
     gps_offset_north_m: 0,
@@ -17,7 +18,7 @@ export default function GpsConsentModal({ device, onSave, onDismiss }) {
     try {
       await onSave({
         gps_consent: consent,
-        gps_offset_enabled: consent === 'accepted' ? !!form.gps_offset_enabled : false,
+        gps_offset_enabled: consent === 'accepted' ? Boolean(form.gps_offset_enabled) : false,
         gps_offset_north_m: Number(form.gps_offset_north_m) || 0,
         gps_offset_east_m: Number(form.gps_offset_east_m) || 0,
       });
@@ -32,32 +33,79 @@ export default function GpsConsentModal({ device, onSave, onDismiss }) {
       <div className="modal-card" role="dialog" aria-label="GPS tracking consent">
         <header className="panel-head">
           <h2>
-            <Icon name="marker" /> Allow GPS tracking?
+            <Icon name="marker" />{' '}
+            {step === 1 ? 'Step 1 of 2 · GPS Tracking' : 'Step 2 of 2 · Location Precision'}
           </h2>
           <button type="button" className="btn" onClick={onDismiss}>
             Decide later
           </button>
         </header>
-        <p className="small">
-          {device?.name || 'This device'} ({device?.id}) can record where it is: latitude, longitude,
-          altitude and speed, shown on the map and saved with rides. Until you accept, no location is
-          stored and only environmental sensor data is recorded. You can change this at any time on the
-          Calibration page.
-        </p>
-        <GpsPrivacyControls value={form} showConsent={false} onChange={(p) => setForm((f) => ({ ...f, ...p }))} />
-        {err && (
-          <p className="small" role="alert">
-            {err}
-          </p>
+
+        {step === 1 ? (
+          <>
+            <p className="small">
+              Allow <strong>{device?.name || device?.id || 'this ESP32'}</strong> to record GPS
+              coordinates, altitude, and route tracks? Temperature, humidity, pressure, and air
+              quality continue working even if GPS stays off.
+            </p>
+            {err && (
+              <p className="small form-error" role="alert">
+                {err}
+              </p>
+            )}
+            <div className="cfg-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => submit('declined')}
+              >
+                Sensors Only (Decline GPS)
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => setStep(2)}
+              >
+                Allow GPS · Next Step
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p className="small">
+              Choose whether to store exact coordinates or shift every reported point by a fixed
+              privacy offset so your exact starting address is never saved.
+            </p>
+            <GpsPrivacyControlsBody
+              value={form}
+              onChange={(patch) => setForm((prev) => ({ ...prev, ...patch }))}
+            />
+            {err && (
+              <p className="small form-error" role="alert">
+                {err}
+              </p>
+            )}
+            <div className="cfg-actions">
+              <button type="button" className="btn" disabled={busy} onClick={() => setStep(1)}>
+                Back
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => submit('accepted')}
+              >
+                {busy
+                  ? 'Saving…'
+                  : form.gps_offset_enabled
+                    ? 'Save with Privacy Offset'
+                    : 'Save Exact GPS'}
+              </button>
+            </div>
+          </>
         )}
-        <div className="cfg-actions">
-          <button type="button" className="btn" disabled={busy} onClick={() => submit('declined')}>
-            Decline GPS tracking
-          </button>
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => submit('accepted')}>
-            {form.gps_offset_enabled ? 'Accept with privacy offset' : 'Accept exact GPS tracking'}
-          </button>
-        </div>
       </div>
     </div>
   );

@@ -90,6 +90,7 @@ export default function RidesPanel({
   const [routeLabel, setRouteLabel] = useState('');
 
   // Store live / CSV controls
+  const [actionMode, setActionMode] = useState('recorder'); // 'recorder' | 'live' | 'import'
   const [captureKind, setCaptureKind] = useState('ride');
   const [captureHours, setCaptureHours] = useState('1');
   const [captureLabel, setCaptureLabel] = useState('');
@@ -419,9 +420,41 @@ export default function RidesPanel({
         </div>
       </header>
 
-      {/* Regrouped 2-Card Controls: ESP32 Hardware Recorder + Live/CSV Session Storage */}
-      <div className="rides-control-grid">
-        {onSendCommand && (
+      {/* Procedural 3-Mode Action Switcher: shows one focused workflow at a time */}
+      <div style={{ marginBottom: 14 }}>
+        <div className="seg" role="tablist" style={{ marginBottom: 10, flexWrap: 'wrap' }}>
+          {onSendCommand && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={actionMode === 'recorder'}
+              className={actionMode === 'recorder' ? 'active' : ''}
+              onClick={() => setActionMode('recorder')}
+            >
+              1. Record on ESP32
+            </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={actionMode === 'live'}
+            className={actionMode === 'live' ? 'active' : ''}
+            onClick={() => setActionMode('live')}
+          >
+            2. Snapshot Live Stream
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={actionMode === 'import'}
+            className={actionMode === 'import' ? 'active' : ''}
+            onClick={() => setActionMode('import')}
+          >
+            3. Import CSV File
+          </button>
+        </div>
+
+        {actionMode === 'recorder' && onSendCommand && (
           <section className="rides-ctrl-card">
             <div className="rides-ctrl-head">
               <strong>ESP32 Hardware Recorder ({deviceId})</strong>
@@ -436,7 +469,11 @@ export default function RidesPanel({
               <SwitchField
                 checked={recActive}
                 onChange={(enable) => handleRideCmd(enable ? 'start_ride' : 'stop_ride')}
-                label={recActive ? 'Recording on ESP32 (toggle off to upload)' : 'Record on ESP32 (2s GPS & Sensors)'}
+                label={
+                  recActive
+                    ? 'Recording on ESP32 (toggle off to stop & upload)'
+                    : 'Start 2s GPS & sensor recording on ESP32'
+                }
               />
               <button
                 type="button"
@@ -450,62 +487,91 @@ export default function RidesPanel({
           </section>
         )}
 
-        <form className="rides-ctrl-card" onSubmit={handleSaveLiveSession}>
-          <div className="rides-ctrl-head">
-            <strong>Store Session (Ride or Fixed Station)</strong>
-            <span className="muted small">Save live MQTT stream or import CSV</span>
-          </div>
+        {actionMode === 'live' && (
+          <form className="rides-ctrl-card" onSubmit={handleSaveLiveSession}>
+            <div className="rides-ctrl-head">
+              <strong>Snapshot Recent Live Stream</strong>
+              <span className="muted small">Step 1: Mode &amp; Window · Step 2: Save</span>
+            </div>
 
-          <div className="rides-capture-selects">
-            <SelectField
-              icon="map-marker-track"
-              ariaLabel="Select session mode"
-              value={captureKind}
-              options={KIND_OPTIONS}
-              onChange={(val) => setCaptureKind(val)}
-            />
-            <SelectField
-              icon="clock"
-              ariaLabel="Select live telemetry time window"
-              value={captureHours}
-              options={WINDOW_OPTIONS}
-              onChange={(val) => setCaptureHours(val)}
-            />
-          </div>
+            <div className="rides-capture-selects">
+              <SelectField
+                icon="map-marker-track"
+                ariaLabel="Select session mode"
+                value={captureKind}
+                options={KIND_OPTIONS}
+                onChange={(val) => setCaptureKind(val)}
+              />
+              <SelectField
+                icon="clock"
+                ariaLabel="Select live telemetry time window"
+                value={captureHours}
+                options={WINDOW_OPTIONS}
+                onChange={(val) => setCaptureHours(val)}
+              />
+            </div>
 
-          <div className="rides-capture-actions">
-            <input
-              type="text"
-              className="flex-1"
-              maxLength={80}
-              placeholder={
-                captureKind === 'station'
-                  ? 'Label (e.g. Lab Bench Station)'
-                  : 'Label (e.g. Morning Campus Loop)'
-              }
-              value={captureLabel}
-              onChange={(e) => setCaptureLabel(e.target.value)}
-            />
-            <button type="submit" className="btn" disabled={savingLive}>
-              {savingLive ? 'Storing…' : 'Store Live'}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={importingCsv}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              {importingCsv ? 'Importing…' : 'Import CSV'}
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              hidden
-              onChange={handleImportCsvFile}
-            />
+            <div className="rides-capture-actions">
+              <input
+                type="text"
+                className="flex-1"
+                maxLength={80}
+                placeholder={
+                  captureKind === 'station'
+                    ? 'Label (e.g. Lab Bench Station)'
+                    : 'Label (e.g. Morning Campus Loop)'
+                }
+                value={captureLabel}
+                onChange={(e) => setCaptureLabel(e.target.value)}
+              />
+              <button type="submit" className="btn btn-primary" disabled={savingLive}>
+                {savingLive ? 'Storing…' : 'Save Snapshot'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {actionMode === 'import' && (
+          <div className="rides-ctrl-card">
+            <div className="rides-ctrl-head">
+              <strong>Import Recorded CSV File</strong>
+              <span className="muted small">Upload from microSD card or computer</span>
+            </div>
+
+            <div className="rides-capture-actions">
+              <SelectField
+                icon="map-marker-track"
+                ariaLabel="Select imported session mode"
+                value={captureKind}
+                options={KIND_OPTIONS}
+                onChange={(val) => setCaptureKind(val)}
+              />
+              <input
+                type="text"
+                className="flex-1"
+                maxLength={80}
+                placeholder="Optional session label"
+                value={captureLabel}
+                onChange={(e) => setCaptureLabel(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={importingCsv}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                {importingCsv ? 'Importing…' : 'Choose CSV File'}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                hidden
+                onChange={handleImportCsvFile}
+              />
+            </div>
           </div>
-        </form>
+        )}
       </div>
 
       {error && (

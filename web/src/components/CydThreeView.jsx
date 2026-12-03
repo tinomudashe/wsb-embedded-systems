@@ -155,7 +155,7 @@ function paintTftCanvas(
   ctx.fillRect(0, 0, 320, 24);
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 10px "Google Sans", Roboto, sans-serif';
+  ctx.font = 'bold 10px Roboto, sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   ctx.fillText('WSB MERITO', 6, 12);
@@ -239,7 +239,7 @@ function paintTftCanvas(
     ctx.fillText(catName, 277.5, 99.5);
 
     ctx.textAlign = 'left';
-    ctx.font = 'bold 20px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 20px Roboto, sans-serif';
     ctx.fillStyle = '#09090b';
     ctx.fillText(`${fmt(activeData.temp, 1)} C`, 14, 63);
 
@@ -252,7 +252,7 @@ function paintTftCanvas(
     ctx.fillStyle = '#52525b';
     ctx.fillText('hPa', 124, 125);
 
-    ctx.font = 'bold 20px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 20px Roboto, sans-serif';
     ctx.fillStyle = '#09090b';
     ctx.fillText(`${fmt(activeData.aqi, 0)}`, 171, 121);
     ctx.font = '9px Roboto, sans-serif';
@@ -294,7 +294,7 @@ function paintTftCanvas(
     ctx.stroke();
   } else if (page === 1) {
     drawCard(6, 28, 308, 26);
-    ctx.font = 'bold 11px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 11px Roboto, sans-serif';
     ctx.fillStyle = '#0066ff';
     ctx.textAlign = 'left';
     ctx.fillText(activeData.fix ? 'STATUS: 3D FIX' : 'STATUS: SEARCHING', 14, 42);
@@ -327,7 +327,7 @@ function paintTftCanvas(
     ctx.fillText('SPEED / COURSE', 14, 174);
     ctx.fillText('SATS / HDOP', 171, 174);
 
-    ctx.font = 'bold 13px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 13px Roboto, sans-serif';
     ctx.fillStyle = '#09090b';
     ctx.fillText(`${fmt(activeData.gpsAlt, 1)} m`, 14, 145);
     ctx.fillStyle = '#0066ff';
@@ -362,7 +362,7 @@ function paintTftCanvas(
     roundRect(ctx, 160, 32, 148, 22, 4);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 11px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 11px Roboto, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(apPreview ? '1. Scan for Wi-Fi' : 'Phone Sign-In QR', 234, 43);
 
@@ -392,7 +392,7 @@ function paintTftCanvas(
     roundRect(ctx, 160, 174, 148, 28, 5);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 11.5px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 11.5px Roboto, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(apPreview ? 'Exit Setup' : 'Wi-Fi Setup', 234, 188);
   } else if (page === 3) {
@@ -423,7 +423,7 @@ function paintTftCanvas(
     roundRect(ctx, 14, 176, 118, 24, 4);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 10.5px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 10.5px Roboto, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(isRec ? 'Stop REC' : 'Start REC', 73, 188);
 
@@ -444,7 +444,7 @@ function paintTftCanvas(
     roundRect(ctx, 16, 28, 288, 26, 5);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 11.5px "Google Sans", Roboto, sans-serif';
+    ctx.font = 'bold 11.5px Roboto, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(tftToast, 160, 41);
   }
@@ -465,7 +465,7 @@ function paintTftCanvas(
       ctx.fillRect(bx, 213, 80, 27);
     }
     ctx.fillStyle = isAct ? '#ffffff' : '#52525b';
-    ctx.font = `${isAct ? 'bold' : '500'} 11px "Google Sans", Roboto, sans-serif`;
+    ctx.font = `${isAct ? 'bold' : '500'} 11px Roboto, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillText(label, bx + 40, 226.5);
   });

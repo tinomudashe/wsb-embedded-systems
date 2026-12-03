@@ -330,8 +330,8 @@ void ensureBleInitialized() {
 
   char devId[36] = "";
   settingsGetDeviceId(devId, sizeof(devId));
-  char bleName[32];
-  snprintf(bleName, sizeof(bleName), "WSB-CYD-%s", devId[0] ? devId : "node");
+  char bleName[29];
+  snprintf(bleName, sizeof(bleName), "WSB-CYD-%.18s", devId[0] ? devId : "node");
 
   NimBLEDevice::init(bleName);
   NimBLEDevice::setMTU(512);
