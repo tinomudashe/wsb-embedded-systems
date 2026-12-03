@@ -59,6 +59,9 @@ void populateJsonObject(const TelemetrySample& s, JsonObject obj, const char* de
 
   JsonObject gpsObj = obj["gps"].to<JsonObject>();
   gpsObj["fix"] = s.gps_fix;
+  if (s.gps_offset_applied) {
+    gpsObj["offset_applied"] = true;
+  }
   if (s.gps_fix) {
     gpsObj["lat"] = round6(s.lat);
     gpsObj["lon"] = round6(s.lon);
@@ -195,6 +198,28 @@ TelemetrySample telemetryBuildSample(uint32_t seq,
       s.course = gps.courseDeg;
       s.gps_valid_mask |= GPS_BIT_COURSE;
     }
+  }
+
+  // Privacy enforcement: nothing about location is queued, sent or logged
+  // unless the owner accepted GPS tracking; optionally shift coordinates.
+  if (cfg.gps_consent != GPS_CONSENT_ACCEPTED) {
+    s.gps_fix = false;
+    s.lat = s.lon = 0.0;
+    s.gps_alt = s.speed_kmh = s.course = 0.0f;
+    s.gps_valid_mask &= static_cast<uint8_t>(~(GPS_BIT_ALT | GPS_BIT_SPEED | GPS_BIT_COURSE));
+  } else if (s.gps_fix && cfg.gps_offset_enabled &&
+             (cfg.gps_offset_north_m != 0.0f || cfg.gps_offset_east_m != 0.0f)) {
+    // Same formula as the server (schemas.offset_latlon).
+    const double kMPerDegLat = 111320.0;
+    double cosLat = cos(s.lat * M_PI / 180.0);
+    if (cosLat < 0.01) cosLat = 0.01;
+    s.lat += cfg.gps_offset_north_m / kMPerDegLat;
+    s.lon += cfg.gps_offset_east_m / (kMPerDegLat * cosLat);
+    if (s.lat > 90.0) s.lat = 90.0;
+    if (s.lat < -90.0) s.lat = -90.0;
+    if (s.lon > 180.0) s.lon -= 360.0;
+    if (s.lon < -180.0) s.lon += 360.0;
+    s.gps_offset_applied = true;
   }
   if (gps.satsValid) {
     s.sats = gps.sats;

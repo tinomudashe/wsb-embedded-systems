@@ -49,6 +49,7 @@ struct TelemetrySample {
   float hdop = 0.0f;
   uint8_t sats = 0;
   uint8_t gps_valid_mask = 0;
+  bool gps_offset_applied = false;  // lat/lon already shifted by the privacy offset
 
   // Environmental
   float temp_c = 0.0f;

@@ -9,6 +9,7 @@
 #include <freertos/semphr.h>
 #include <qrcode.h>
 #include <cmath>
+#include <esp_system.h>
 #include <ctime>
 #include "config.h"
 #include "portal.h"
@@ -47,6 +48,13 @@ constexpr int SYS_SYNC_BTN_X = 114;
 constexpr int SYS_SYNC_BTN_Y = 180;
 constexpr int SYS_SYNC_BTN_W = 78;
 constexpr int SYS_SYNC_BTN_H = 24;
+
+// GPS consent prompt (shown on every page until the owner decides)
+constexpr int CONSENT_BTN_Y = 150;
+constexpr int CONSENT_BTN_W = 94;
+constexpr int CONSENT_BTN_H = 30;
+constexpr int CONSENT_BTN_X[3] = {12, 113, 214};  // ACCEPT, OFFSET, DECLINE
+constexpr float CONSENT_OFFSET_RADIUS_M = 500.0f;
 
 TFT_eSPI s_tft;
 TFT_eSprite s_statusSpr(&s_tft);
@@ -661,6 +669,60 @@ void drawBlueButton(int x, int y, int w, int h, const char* label) {
   s_tft.drawString(label, x + (w / 2), y + (h / 2) + 1);
 }
 
+bool s_consentDrawn = false;
+
+void drawConsentPrompt() {
+  drawCardFrame(6, 28, 308, 178, true, 4);
+  s_tft.setTextPadding(0);
+  s_tft.setTextDatum(TL_DATUM);
+  s_tft.setTextFont(2);
+  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
+  s_tft.drawString("Allow GPS tracking?", 16, 40);
+  s_tft.setTextFont(1);
+  s_tft.setTextColor(COL_MUTED, COL_CARD, true);
+  s_tft.drawString("This unit can record where it is (position,", 16, 66);
+  s_tft.drawString("altitude, speed) and save it with rides.", 16, 78);
+  s_tft.drawString("Until you choose, no location is stored or sent.", 16, 94);
+  s_tft.setTextColor(COL_TEXT, COL_CARD, true);
+  s_tft.drawString("ACCEPT: exact location", 16, 114);
+  s_tft.drawString("OFFSET: accept, shifted ~500 m for privacy", 16, 126);
+  s_tft.drawString("DECLINE: no GPS data at all", 16, 138);
+  drawBlueButton(CONSENT_BTN_X[0], CONSENT_BTN_Y, CONSENT_BTN_W, CONSENT_BTN_H, "ACCEPT");
+  drawBlueButton(CONSENT_BTN_X[1], CONSENT_BTN_Y, CONSENT_BTN_W, CONSENT_BTN_H, "OFFSET");
+  drawBlueButton(CONSENT_BTN_X[2], CONSENT_BTN_Y, CONSENT_BTN_W, CONSENT_BTN_H, "DECLINE");
+  s_consentDrawn = true;
+}
+
+// Returns true when the touch hit the consent prompt (always swallowed while pending).
+bool handleConsentTouch(int x, int y) {
+  if (y < CONSENT_BTN_Y || y > CONSENT_BTN_Y + CONSENT_BTN_H) return true;
+  int choice = -1;
+  for (int i = 0; i < 3; ++i) {
+    if (x >= CONSENT_BTN_X[i] && x <= CONSENT_BTN_X[i] + CONSENT_BTN_W) choice = i;
+  }
+  if (choice < 0) return true;
+
+  if (choice == 0) {
+    settingsSetGpsPrivacy(GPS_CONSENT_ACCEPTED, false, 0.0f, 0.0f);
+    uiShowToast("GPS tracking accepted", 2500);
+  } else if (choice == 1) {
+    const float ang = (esp_random() % 36000) * 0.01f * 0.0174533f;
+    const float dist = CONSENT_OFFSET_RADIUS_M * (0.6f + 0.4f * ((esp_random() % 1000) / 1000.0f));
+    settingsSetGpsPrivacy(GPS_CONSENT_ACCEPTED, true, roundf(dist * cosf(ang)), roundf(dist * sinf(ang)));
+    uiShowToast("GPS accepted with ~500 m offset", 2500);
+  } else {
+    settingsSetGpsPrivacy(GPS_CONSENT_DECLINED, false, 0.0f, 0.0f);
+    uiShowToast("GPS tracking declined", 2500);
+  }
+  netLogEvent("INFO", "gps_privacy", choice == 2 ? "GPS declined on board" : "GPS accepted on board");
+  netRequestGpsConsentSync();
+  s_consentDrawn = false;
+  s_needFullPageRedraw.store(true);
+  s_lastUiUpdateMs = 0;
+  netRequestStatusPublish();
+  return true;
+}
+
 void drawQrHeaderPill(const char* title) {
   s_tft.fillRoundRect(160, 30, 148, 22, 4, COL_BLUE);
   s_tft.setTextFont(2);
@@ -1060,6 +1122,12 @@ void uiPollTouch() {
     return;
   }
 
+  // GPS consent prompt owns the content area until the owner decides.
+  if (settingsGet().gps_consent == GPS_CONSENT_PENDING && mappedY < 208) {
+    handleConsentTouch(mappedX, mappedY);
+    return;
+  }
+
   // Bottom tab bar direct selection (y >= 208)
   if (mappedY >= 208) {
     int tab = constrain(mappedX / 80, 0, PAGE_COUNT - 1);
@@ -1205,6 +1273,19 @@ void uiUpdate(const EnvReading& env,
   }
 
   drawStatusBar(gps, net, bufferedCount);
+
+  if (cfg.gps_consent == GPS_CONSENT_PENDING) {
+    if (full || !s_consentDrawn) {
+      s_tft.fillRect(0, TOP_BAR_H, SCREEN_W, CONTENT_H, COL_BG);
+      drawConsentPrompt();
+    }
+    if (toastActive) {
+      drawToastBanner(toastMsg);
+      s_toastWasVisible = true;
+    }
+    return;
+  }
+  s_consentDrawn = false;
 
   switch (activePage) {
     case PAGE_ENV:

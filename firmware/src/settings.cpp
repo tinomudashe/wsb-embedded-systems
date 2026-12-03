@@ -39,6 +39,9 @@ void clampConfig(DeviceConfig& c) {
   if (c.gps_baud < 4800 || c.gps_baud > 115200) {
     c.gps_baud = 9600;
   }
+  if (c.gps_consent > GPS_CONSENT_DECLINED) c.gps_consent = GPS_CONSENT_PENDING;
+  c.gps_offset_north_m = constrain(c.gps_offset_north_m, -5000.0f, 5000.0f);
+  c.gps_offset_east_m = constrain(c.gps_offset_east_m, -5000.0f, 5000.0f);
 }
 
 void saveToNvsLocked(const DeviceConfig& c) {
@@ -59,6 +62,10 @@ void saveToNvsLocked(const DeviceConfig& c) {
   prefs.putUShort("sdim", c.screen_dim_s);
   prefs.putUShort("soff", c.screen_off_s);
   prefs.putUInt("gbaud", c.gps_baud);
+  prefs.putUChar("gcons", c.gps_consent);
+  prefs.putBool("goffen", c.gps_offset_enabled);
+  prefs.putFloat("goffn", c.gps_offset_north_m);
+  prefs.putFloat("goffe", c.gps_offset_east_m);
   prefs.end();
 }
 
@@ -104,6 +111,10 @@ void settingsInit() {
       loaded.screen_dim_s = prefs.getUShort("sdim", 30);
       loaded.screen_off_s = prefs.getUShort("soff", 120);
       loaded.gps_baud = prefs.getUInt("gbaud", 9600);
+      loaded.gps_consent = prefs.getUChar("gcons", GPS_CONSENT_PENDING);
+      loaded.gps_offset_enabled = prefs.getBool("goffen", false);
+      loaded.gps_offset_north_m = prefs.getFloat("goffn", 0.0f);
+      loaded.gps_offset_east_m = prefs.getFloat("goffe", 0.0f);
       clampConfig(loaded);
       Serial.printf("[CFG] Loaded NVS config v%u (intv=%us, baud=%u)\n",
                     loaded.version, loaded.telemetry_interval_s, loaded.gps_baud);
@@ -243,6 +254,21 @@ bool settingsApplyJson(const char* json, size_t len, bool* gpsBaudChanged) {
   if (!doc["gps_baud"].isNull()) {
     next.gps_baud = doc["gps_baud"].as<uint32_t>();
   }
+  if (doc["gps_consent"].is<const char*>()) {
+    const char* gc = doc["gps_consent"].as<const char*>();
+    if (strcmp(gc, "accepted") == 0) next.gps_consent = GPS_CONSENT_ACCEPTED;
+    else if (strcmp(gc, "declined") == 0) next.gps_consent = GPS_CONSENT_DECLINED;
+    else next.gps_consent = GPS_CONSENT_PENDING;
+  }
+  if (!doc["gps_offset_enabled"].isNull()) {
+    next.gps_offset_enabled = doc["gps_offset_enabled"].as<bool>();
+  }
+  if (!doc["gps_offset_north_m"].isNull()) {
+    next.gps_offset_north_m = doc["gps_offset_north_m"].as<float>();
+  }
+  if (!doc["gps_offset_east_m"].isNull()) {
+    next.gps_offset_east_m = doc["gps_offset_east_m"].as<float>();
+  }
 
   clampConfig(next);
   bool baudChanged = (next.gps_baud != s_cfg.gps_baud);
@@ -261,6 +287,20 @@ bool settingsApplyJson(const char* json, size_t len, bool* gpsBaudChanged) {
                 next.auto_brightness ? 1 : 0, next.screen_dim_s, next.screen_off_s,
                 next.gps_baud);
   return true;
+}
+
+void settingsSetGpsPrivacy(uint8_t consent, bool offsetEnabled, float northM, float eastM) {
+  if (!s_cfgMutex) return;
+  xSemaphoreTake(s_cfgMutex, portMAX_DELAY);
+  s_cfg.gps_consent = consent;
+  s_cfg.gps_offset_enabled = offsetEnabled;
+  s_cfg.gps_offset_north_m = northM;
+  s_cfg.gps_offset_east_m = eastM;
+  clampConfig(s_cfg);
+  saveToNvsLocked(s_cfg);
+  xSemaphoreGive(s_cfgMutex);
+  Serial.printf("[CFG] GPS privacy set locally: consent=%u offset=%d (%.0f N, %.0f E)\n",
+                consent, offsetEnabled ? 1 : 0, northM, eastM);
 }
 
 void settingsSetDisplayBrightness(uint8_t brightness) {

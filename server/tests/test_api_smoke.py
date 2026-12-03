@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from app import store
-from app.schemas import normalize_telemetry
+from app.schemas import DeviceConfig, normalize_telemetry
 
 DEVICE = "cyd-smoke"
 PASSWORD = "smoke-pass-123"
@@ -31,6 +31,7 @@ def _create_device(client, device_id: str = DEVICE) -> dict:
         json={"device_id": device_id, "name": "Smoke CYD", "location_label": "Lab"},
     )
     assert response.status_code == 200, response.text
+    store.save_config(device_id, {**DeviceConfig().model_dump(), "gps_consent": "accepted"}, 1, "test")
     return response.json()
 
 

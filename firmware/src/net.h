@@ -31,4 +31,6 @@ uint32_t netConsumePendingGpsBaud();
 bool netConsumeForceSample();
 void netRequestStatusPublish();
 void netRequestRideUpload();
+// Queue the touchscreen GPS consent decision for upload to the dashboard.
+void netRequestGpsConsentSync();
 void netLogEvent(const char* level, const char* event, const char* detail);

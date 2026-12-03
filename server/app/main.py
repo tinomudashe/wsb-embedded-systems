@@ -28,6 +28,7 @@ from .schemas import (
     DeviceCommandRequest,
     DeviceConfig,
     DeviceConfigUpdate,
+    DeviceGpsConsentRequest,
     DeviceCreateRequest,
     DeviceSimulateRequest,
     LoginRequest,
@@ -90,7 +91,8 @@ def _ride_num(row: dict, field: str) -> float | None:
     return value
 
 
-def _ride_row_message(row: dict, device_id: str) -> tuple[dict, list[str]]:
+def _ride_row_message(row: dict, device_id: str, privacy: dict | None = None,
+                      apply_offset: bool = True) -> tuple[dict, list[str]]:
     ts = _ride_ts(row.get("ts"))
     lat = _ride_num(row, "lat")
     lon = _ride_num(row, "lon")
@@ -124,7 +126,8 @@ def _ride_row_message(row: dict, device_id: str) -> tuple[dict, list[str]]:
         "sys": {},
     }
     rec, warnings = normalize_telemetry(
-        msg, device_id, "upload", allow_agps_fallback=False, derive_aqi=False
+        msg, device_id, "upload", allow_agps_fallback=False, derive_aqi=False,
+        gps_privacy=privacy, apply_offset=apply_offset,
     )
     ts_warnings = [w for w in warnings if w.startswith("ts:")]
     if ts_warnings:
@@ -132,7 +135,7 @@ def _ride_row_message(row: dict, device_id: str) -> tuple[dict, list[str]]:
     return rec, warnings
 
 
-def _parse_ride_csv(raw: bytes, device_id: str) -> tuple[list[dict], list[dict], int, int]:
+def _parse_ride_csv(raw: bytes, device_id: str, apply_offset: bool = True) -> tuple[list[dict], list[dict], int, int]:
     """Return (accepted records, first row errors, total rejected, warning count)."""
     try:
         text = raw.decode("utf-8-sig")
@@ -152,11 +155,12 @@ def _parse_ride_csv(raw: bytes, device_id: str) -> tuple[list[dict], list[dict],
     errors: list[dict] = []
     rejected = 0
     warnings_total = 0
+    privacy = store.gps_privacy(device_id)
     for index, row in enumerate(reader, start=1):
         if index > MAX_RIDE_ROWS:
             raise HTTPException(413, f"ride larger than {MAX_RIDE_ROWS} rows")
         try:
-            rec, warnings = _ride_row_message(row, device_id)
+            rec, warnings = _ride_row_message(row, device_id, privacy, apply_offset)
         except _RideRowError as e:
             rejected += 1
             if len(errors) < 10:
@@ -174,6 +178,7 @@ def _process_ride_upload(
     *,
     kind: str = "ride",
     label: str = "",
+    offset_applied: bool = False,
 ) -> dict:
     sha256 = hashlib.sha256(raw).hexdigest()
     existing = store.find_ride_by_hash(device_id, sha256)
@@ -192,7 +197,7 @@ def _process_ride_upload(
             "duplicate": True,
         }
 
-    accepted, errors, rejected, warnings_total = _parse_ride_csv(raw, device_id)
+    accepted, errors, rejected, warnings_total = _parse_ride_csv(raw, device_id, apply_offset=not offset_applied)
     if not accepted:
         store.add_log("device", "ride_rejected",
                       f"Ride upload {filename} had no valid rows ({rejected} errors)", level="WARN",
@@ -461,6 +466,30 @@ def device_bootstrap(body: DeviceBootstrapRequest):
     return store.bootstrap_device(body.mac, body.device_id, body.device_key, body.fw)
 
 
+@app.post("/api/device/gps-consent")
+def device_gps_consent(body: DeviceGpsConsentRequest, device_id: str = Depends(auth.require_device)):
+    """The owner answered the GPS prompt on the board; mirror it into the device config."""
+    current = store.get_config(device_id) or {"version": 0, **DeviceConfig().model_dump()}
+    merged = {k: v for k, v in current.items() if k != "version" and not k.startswith("_")}
+    merged.update(
+        gps_consent=body.consent,
+        gps_offset_enabled=bool(body.offset_enabled and body.consent == "accepted"),
+        gps_offset_north_m=body.north_m if body.consent == "accepted" else 0.0,
+        gps_offset_east_m=body.east_m if body.consent == "accepted" else 0.0,
+    )
+    try:
+        cfg = DeviceConfig(**merged)
+    except PydanticValidationError as e:
+        raise HTTPException(422, "; ".join(err["msg"] for err in e.errors()))
+    saved = store.save_config(device_id, cfg.model_dump(), current["version"] + 1, f"device:{device_id}")
+    pushed = mqtt_bridge.publish_config(device_id)
+    store.add_log("device", "gps_privacy_updated",
+                  f"GPS consent={cfg.gps_consent} offset={'on' if cfg.gps_offset_enabled else 'off'} set on the board",
+                  device_id=device_id)
+    hub.publish({"type": "config", "device_id": device_id, "config": saved})
+    return {"ok": True, "version": saved["version"], "pushed": pushed}
+
+
 @app.post("/api/ingest")
 async def ingest(request: Request, device_id: str = Depends(auth.require_device)):
     raw = await request.body()
@@ -476,10 +505,11 @@ async def ingest(request: Request, device_id: str = Depends(auth.require_device)
         raise HTTPException(413, f"batch larger than {MAX_BATCH}")
 
     def work():
+        privacy = store.gps_privacy(device_id)
         recs, rejected, warnings_total = [], [], 0
         for i, item in enumerate(items):
             try:
-                rec, warnings = normalize_telemetry(item, device_id, "http")
+                rec, warnings = normalize_telemetry(item, device_id, "http", gps_privacy=privacy)
                 if warnings:
                     warnings_total += 1
                     store.log_rejected(device_id, "partial: " + "; ".join(warnings), item)
@@ -541,7 +571,10 @@ async def upload_ride(device_id: str, request: Request, auth_device: str = Depen
     if len(raw) > MAX_RIDE_BYTES:
         raise HTTPException(413, f"ride larger than {MAX_RIDE_BYTES} bytes")
     safe_name = os.path.basename((filename or "ride.csv").replace("\\", "/"))[:200] or "ride.csv"
-    return await asyncio.to_thread(_process_ride_upload, device_id, safe_name, raw)
+    # New firmware shifts coordinates on-device and flags it so the server does not offset twice.
+    offset_applied = request.headers.get("x-gps-offset-applied") == "1"
+    return await asyncio.to_thread(_process_ride_upload, device_id, safe_name, raw,
+                                   offset_applied=offset_applied)
 
 
 # ============================ user endpoints ===========================
@@ -767,6 +800,12 @@ def put_config(device_id: str, update: DeviceConfigUpdate, user: str = Depends(a
         cfg = DeviceConfig(**merged)
     except PydanticValidationError as e:
         raise HTTPException(422, "; ".join(err["msg"] for err in e.errors()))
+    priv_keys = ("gps_consent", "gps_offset_enabled", "gps_offset_north_m", "gps_offset_east_m")
+    if any(cfg.model_dump().get(k) != current.get(k, DeviceConfig().model_dump()[k]) for k in priv_keys):
+        store.add_log("server", "gps_privacy_updated",
+                      f"GPS consent={cfg.gps_consent} offset={'on' if cfg.gps_offset_enabled else 'off'} "
+                      f"({cfg.gps_offset_north_m:g} m N, {cfg.gps_offset_east_m:g} m E) set by '{user}'",
+                      device_id=device_id)
     saved = store.save_config(device_id, cfg.model_dump(), current["version"] + 1, user)
     pushed = mqtt_bridge.publish_config(device_id)
     store.add_log("server", "config_update", f"Config v{saved['version']} saved by '{user}' (MQTT push={pushed})", device_id=device_id)
@@ -837,7 +876,7 @@ def simulate_device_telemetry(device_id: str, body: DeviceSimulateRequest, user:
             "cfg_version": d.get("cfg_version") or 1,
         },
     }
-    rec, _ = normalize_telemetry(msg, device_id, "sim")
+    rec, _ = normalize_telemetry(msg, device_id, "sim", gps_privacy=store.gps_privacy(device_id))
     store.store_telemetry([rec])
     st = {}
     if d.get("last_status"):

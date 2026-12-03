@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 import pytest
 
+from app.schemas import DeviceConfig
+
 SERVER_DIR = Path(__file__).resolve().parents[1]
 TMP_DIR = Path(tempfile.mkdtemp(prefix="wsb-rides-tests-"))
 atexit.register(shutil.rmtree, TMP_DIR, ignore_errors=True)
@@ -103,6 +105,8 @@ def client():
 def make_device(name: str = "Ride Test Device") -> tuple[str, str]:
     device_id = f"test-{uuid.uuid4().hex[:8]}"
     key = store.create_device(device_id, name)
+    # GPS is only stored for devices whose owner accepted tracking.
+    store.save_config(device_id, {**DeviceConfig().model_dump(), "gps_consent": "accepted"}, 1, None)
     return device_id, key
 
 

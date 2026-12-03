@@ -59,6 +59,7 @@ std::atomic<uint32_t> s_pendingGpsBaud{0};
 std::atomic<bool> s_statusPublishNeeded{false};
 std::atomic<bool> s_forceSampleNow{false};
 std::atomic<bool> s_forceRideUpload{false};
+std::atomic<bool> s_gpsConsentSyncNeeded{false};
 
 bool s_ntpConfigured = false;
 bool s_wasWifiConnected = false;
@@ -432,6 +433,43 @@ bool fetchBootConfigHttp(const DeviceCredentials& cred) {
   return false;
 }
 
+// Pushes the on-device GPS consent/offset decision to the server, which then
+// stores it in the device config and re-publishes it (retained MQTT + HTTP).
+bool postGpsConsentHttp(const DeviceCredentials& cred) {
+  if (cred.device_id.length() == 0 || cred.device_key.length() == 0) {
+    return false;
+  }
+  DeviceConfig cfg = settingsGet();
+  if (cfg.gps_consent == GPS_CONSENT_PENDING) {
+    return true;  // nothing to sync
+  }
+
+  JsonDocument doc;
+  doc["consent"] = (cfg.gps_consent == GPS_CONSENT_ACCEPTED) ? "accepted" : "declined";
+  doc["offset_enabled"] = cfg.gps_offset_enabled;
+  doc["north_m"] = cfg.gps_offset_north_m;
+  doc["east_m"] = cfg.gps_offset_east_m;
+  String body;
+  serializeJson(doc, body);
+
+  WiFiClient client;
+  HTTPClient http;
+  char url[128];
+  snprintf(url, sizeof(url), "http://%s:%d/api/device/gps-consent", SERVER_HOST, HTTP_PORT);
+  http.setTimeout(5000);
+  http.setReuse(false);
+  if (!http.begin(client, url)) {
+    return false;
+  }
+  http.addHeader("X-Device-Id", cred.device_id);
+  http.addHeader("X-Device-Key", cred.device_key);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(body);
+  http.end();
+  Serial.printf("[HTTP] POST /api/device/gps-consent -> %d\n", code);
+  return code >= 200 && code < 300;
+}
+
 bool postBatchHttp(const DeviceCredentials& cred, const TelemetrySample* samples, size_t count) {
   if (!samples || count == 0 || cred.device_id.length() == 0 || cred.device_key.length() == 0) {
     return false;
@@ -781,6 +819,15 @@ void netTaskFn(void* param) {
         }
       }
 
+      // Push a pending touchscreen GPS consent decision, then pull the merged config.
+      if (s_gpsConsentSyncNeeded.load() && !portalIsActive()) {
+        if (postGpsConsentHttp(cred)) {
+          s_gpsConsentSyncNeeded.store(false);
+          fetchBootConfigHttp(cred);
+          netLogEvent("INFO", "gps_privacy", "GPS consent decision synced to dashboard");
+        }
+      }
+
       // Fetch boot config once via HTTP until succeeded
       bool bootFetched = false;
       updateStatusLocked([&bootFetched](NetStatus& st) { bootFetched = st.bootConfigFetched; });
@@ -924,6 +971,10 @@ bool netConsumeForceSample() {
 
 void netRequestStatusPublish() {
   s_statusPublishNeeded.store(true);
+}
+
+void netRequestGpsConsentSync() {
+  s_gpsConsentSyncNeeded.store(true);
 }
 
 void netRequestRideUpload() {

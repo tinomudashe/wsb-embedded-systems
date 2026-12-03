@@ -103,6 +103,9 @@ export default function InteractiveMap({
   onClearSelectedRide = null,
   tall = false,
   deviceId,
+  gpsConsent = 'accepted',
+  gpsOffsetLabel = '',
+  onOpenPrivacy = null,
 }) {
   const mapRef = useRef(null);
   const hasCenteredRef = useRef(false);
@@ -421,6 +424,33 @@ export default function InteractiveMap({
           <span>{mapStatus.label || 'Satellite'}</span>
         </span>
       </header>
+
+      {gpsConsent !== 'accepted' ? (
+        <div className="gps-notice" role="status">
+          <Icon name="marker" />
+          <span>
+            GPS tracking is {gpsConsent === 'declined' ? 'declined' : 'not enabled'} for this unit, so no
+            location is recorded or shown.
+          </span>
+          {onOpenPrivacy && (
+            <button type="button" className="btn" onClick={onOpenPrivacy}>
+              GPS privacy settings
+            </button>
+          )}
+        </div>
+      ) : (
+        gpsOffsetLabel && (
+          <div className="gps-notice" role="status">
+            <Icon name="marker" />
+            <span>Location offset active ({gpsOffsetLabel}). Map positions are intentionally shifted.</span>
+            {onOpenPrivacy && (
+              <button type="button" className="btn" onClick={onOpenPrivacy}>
+                Change
+              </button>
+            )}
+          </div>
+        )
+      )}
 
       <div className="mapcn-stage">
         <div className={`map-box ${tall ? 'map-box-tall' : ''}`}>

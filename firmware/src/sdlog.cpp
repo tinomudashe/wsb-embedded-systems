@@ -705,6 +705,8 @@ bool sdlogUploadPending() {
   http.addHeader("X-Device-Id", cred.device_id);
   http.addHeader("X-Device-Key", cred.device_key);
   http.addHeader("X-Filename", filename);
+  // Rows were already consent-filtered and offset on the device.
+  http.addHeader("X-GPS-Offset-Applied", "1");
 
   // Stream directly from file instead of buffering in RAM.
   if (usingSd) {

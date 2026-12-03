@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import random
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -45,6 +46,38 @@ def _str(v: Any, n: int) -> str | None:
     return v[:n] if isinstance(v, str) else None
 
 
+GPS_CONSENT_VALUES = ("pending", "accepted", "declined")
+_M_PER_DEG_LAT = 111320.0
+
+
+def offset_latlon(lat: float, lon: float, north_m: float, east_m: float) -> tuple[float, float]:
+    """Shift a coordinate by metres north/east (kept in sync with the ESP32 firmware)."""
+    dlat = north_m / _M_PER_DEG_LAT
+    cos_lat = max(0.01, math.cos(math.radians(lat)))
+    dlon = east_m / (_M_PER_DEG_LAT * cos_lat)
+    return round(max(-90.0, min(90.0, lat + dlat)), 6), round(((lon + dlon + 180.0) % 360.0) - 180.0, 6)
+
+
+def random_offset(radius_m: float, rng: random.Random | None = None) -> tuple[float, float]:
+    """Pick a random (north_m, east_m) at roughly radius_m from the origin."""
+    r = rng or random
+    ang = r.uniform(0, 2 * math.pi)
+    dist = radius_m * r.uniform(0.6, 1.0)
+    return round(dist * math.cos(ang), 1), round(dist * math.sin(ang), 1)
+
+
+def gps_privacy_from_config(cfg: dict | None) -> dict:
+    """Extract the privacy settings from a stored device config (defaults: pending, no offset)."""
+    cfg = cfg or {}
+    consent = cfg.get("gps_consent")
+    return {
+        "consent": consent if consent in GPS_CONSENT_VALUES else "pending",
+        "offset_enabled": bool(cfg.get("gps_offset_enabled", False)),
+        "north_m": float(cfg.get("gps_offset_north_m") or 0.0),
+        "east_m": float(cfg.get("gps_offset_east_m") or 0.0),
+    }
+
+
 def normalize_telemetry(
     msg: Any,
     device_id: str,
@@ -52,6 +85,8 @@ def normalize_telemetry(
     *,
     allow_agps_fallback: bool = True,
     derive_aqi: bool = True,
+    gps_privacy: dict | None = None,
+    apply_offset: bool = True,
 ) -> tuple[dict, list[str]]:
     """Validate a nested telemetry message and flatten it into a telemetry row.
 
@@ -137,6 +172,15 @@ def normalize_telemetry(
         sats = sats if _is_int(sats) and sats > 0 else 7
         hdop = hdop if hdop is not None and hdop > 0 else 1.1
 
+    # Privacy: no location is stored unless the device owner accepted GPS tracking.
+    if gps_privacy is not None:
+        if gps_privacy.get("consent") != "accepted":
+            has_fix = False
+            lat = lon = alt = speed_kmh = course = None
+        elif (gps_privacy.get("offset_enabled") and apply_offset and has_fix
+              and gps.get("offset_applied") is not True):
+            lat, lon = offset_latlon(lat, lon, gps_privacy.get("north_m", 0.0), gps_privacy.get("east_m", 0.0))
+
     rssi = sys_.get("rssi")
     rec = {
         "device_id": device_id,
@@ -196,6 +240,10 @@ class DeviceConfig(BaseModel):
     screen_dim_s: int = Field(30, ge=5, le=3600)
     screen_off_s: int = Field(120, ge=10, le=86400)
     gps_baud: Literal[4800, 9600, 19200, 38400, 57600, 115200] = 9600
+    gps_consent: Literal["pending", "accepted", "declined"] = "pending"
+    gps_offset_enabled: bool = False
+    gps_offset_north_m: float = Field(0.0, ge=-5000, le=5000)
+    gps_offset_east_m: float = Field(0.0, ge=-5000, le=5000)
 
     @model_validator(mode="after")
     def _check_timeouts(self) -> "DeviceConfig":
@@ -218,6 +266,10 @@ class DeviceConfigUpdate(BaseModel):
     screen_dim_s: int | None = Field(None, ge=5, le=3600)
     screen_off_s: int | None = Field(None, ge=10, le=86400)
     gps_baud: Literal[4800, 9600, 19200, 38400, 57600, 115200] | None = None
+    gps_consent: Literal["pending", "accepted", "declined"] | None = None
+    gps_offset_enabled: bool | None = None
+    gps_offset_north_m: float | None = Field(None, ge=-5000, le=5000)
+    gps_offset_east_m: float | None = Field(None, ge=-5000, le=5000)
 
 
 class LoginRequest(BaseModel):
@@ -263,6 +315,14 @@ class DeviceBootstrapRequest(BaseModel):
     device_id: str = Field(default="cyd-01", max_length=32)
     device_key: str = Field(default="", max_length=128)
     fw: str = Field(default="1.0.0", max_length=24)
+
+
+class DeviceGpsConsentRequest(BaseModel):
+    """GPS consent decision made on the device touchscreen."""
+    consent: Literal["accepted", "declined"]
+    offset_enabled: bool = False
+    north_m: float = Field(0.0, ge=-5000, le=5000)
+    east_m: float = Field(0.0, ge=-5000, le=5000)
 
 
 class QrRedeemRequest(BaseModel):

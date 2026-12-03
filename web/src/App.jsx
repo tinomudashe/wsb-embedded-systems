@@ -12,6 +12,8 @@ import LogsPanel from './components/LogsPanel';
 import RidesPanel from './components/RidesPanel';
 import CydBoardEmulator from './components/CydBoardEmulator';
 import ProfileModal from './components/ProfileModal';
+import GpsConsentModal from './components/GpsConsentModal';
+import { describeOffset } from './components/GpsPrivacyControls';
 import RegisterDeviceModal from './components/RegisterDeviceModal';
 
 const LS = typeof window !== 'undefined' ? window.localStorage : null;
@@ -101,6 +103,7 @@ export default function App() {
 
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showRegisterModal, setShowRegisterModal] = useState(false);
+  const [consentDismissed, setConsentDismissed] = useState({});
 
   const [liveStatus, setLiveStatus] = useState({ mode: 'connecting', text: 'connecting…' });
   const [pulse, setPulse] = useState(false);
@@ -611,6 +614,13 @@ export default function App() {
   }
 
   const device = detail?.device;
+  const gpsConsent = detail?.config?.gps_consent ?? 'pending';
+  const gpsOffsetLabel = detail?.config?.gps_offset_enabled
+    ? describeOffset(detail.config.gps_offset_north_m, detail.config.gps_offset_east_m)
+    : '';
+  const showConsentModal =
+    !!device && device.id === deviceId && gpsConsent === 'pending' && !consentDismissed[deviceId] &&
+    !showProfileModal && !showRegisterModal;
   const activeTabIdx = Math.max(
     0,
     NAV_PAGES.findIndex((p) => p.path === activeRoute)
@@ -689,6 +699,9 @@ export default function App() {
                   lastFix={detail?.last_fix}
                   track={trackPoints}
                   deviceId={deviceId}
+                  gpsConsent={gpsConsent}
+                  gpsOffsetLabel={gpsOffsetLabel}
+                  onOpenPrivacy={() => navigateTo('/calibration')}
                 />
               </section>
             </>
@@ -704,6 +717,9 @@ export default function App() {
                 selectedRide={selectedRideDetail}
                 onClearSelectedRide={() => setSelectedRideDetail(null)}
                 deviceId={deviceId}
+                gpsConsent={gpsConsent}
+                gpsOffsetLabel={gpsOffsetLabel}
+                onOpenPrivacy={() => navigateTo('/calibration')}
               />
 
               <RidesPanel
@@ -761,6 +777,17 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {showConsentModal && (
+        <GpsConsentModal
+          device={device}
+          onSave={async (payload) => {
+            await handleSaveConfig(payload);
+            setConsentDismissed((prev) => ({ ...prev, [deviceId]: true }));
+          }}
+          onDismiss={() => setConsentDismissed((prev) => ({ ...prev, [deviceId]: true }))}
+        />
+      )}
 
       {showProfileModal && (
         <ProfileModal

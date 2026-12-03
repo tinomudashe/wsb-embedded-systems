@@ -73,9 +73,10 @@ def _on_message(client, userdata, msg: mqtt.MQTTMessage):
 
         items = payload if isinstance(payload, list) else [payload]
         recs = []
+        privacy = store.gps_privacy(device_id)
         for item in items:
             try:
-                rec, warnings = normalize_telemetry(item, device_id, "mqtt")
+                rec, warnings = normalize_telemetry(item, device_id, "mqtt", gps_privacy=privacy)
                 if warnings:
                     store.log_rejected(device_id, "partial: " + "; ".join(warnings), item)
                 recs.append(rec)

@@ -2474,3 +2474,47 @@ table.data tbody tr:hover {
   color: var(--blue);
   font-size: 13px;
 }
+
+/* GPS privacy controls */
+.gps-privacy {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 14px;
+}
+@media (max-width: 560px) {
+  .gps-privacy {
+    grid-template-columns: 1fr;
+  }
+}
+.gps-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cfg-group-title {
+  margin: 8px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+.modal-card .gps-privacy {
+  margin: 12px 0;
+}
+.gps-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--text);
+  background: #f4f4f5;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.gps-notice span {
+  flex: 1 1 240px;
+}

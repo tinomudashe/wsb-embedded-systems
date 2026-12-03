@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import Icon from './Icon';
 import { NumberField, SelectField, SwitchField } from './FormControls';
+import GpsPrivacyControls from './GpsPrivacyControls';
 
 export function formatDuration(ms) {
   if (ms === null || ms === undefined) return '--';
@@ -29,6 +30,10 @@ const DEFAULT_FORM = {
   screen_dim_s: 30,
   screen_off_s: 120,
   gps_baud: 9600,
+  gps_consent: 'pending',
+  gps_offset_enabled: false,
+  gps_offset_north_m: 0,
+  gps_offset_east_m: 0,
 };
 
 const BAUD_OPTIONS = [4800, 9600, 19200, 38400, 57600, 115200].map((b) => ({
@@ -62,6 +67,10 @@ export default function CalibrationPanel({
       screen_dim_s: config.screen_dim_s ?? 30,
       screen_off_s: config.screen_off_s ?? 120,
       gps_baud: config.gps_baud ?? 9600,
+      gps_consent: config.gps_consent ?? 'pending',
+      gps_offset_enabled: !!config.gps_offset_enabled,
+      gps_offset_north_m: config.gps_offset_north_m ?? 0,
+      gps_offset_east_m: config.gps_offset_east_m ?? 0,
     });
   }, [config]);
 
@@ -86,6 +95,10 @@ export default function CalibrationPanel({
         screen_dim_s: Number(form.screen_dim_s),
         screen_off_s: Number(form.screen_off_s),
         gps_baud: Number(form.gps_baud),
+        gps_consent: form.gps_consent,
+        gps_offset_enabled: Boolean(form.gps_offset_enabled),
+        gps_offset_north_m: Number(form.gps_offset_north_m) || 0,
+        gps_offset_east_m: Number(form.gps_offset_east_m) || 0,
       };
       const saved = await onSaveConfig(payload);
       setStatusMsg({
@@ -115,6 +128,10 @@ export default function CalibrationPanel({
       screen_dim_s: config.screen_dim_s ?? 30,
       screen_off_s: config.screen_off_s ?? 120,
       gps_baud: config.gps_baud ?? 9600,
+      gps_consent: config.gps_consent ?? 'pending',
+      gps_offset_enabled: !!config.gps_offset_enabled,
+      gps_offset_north_m: config.gps_offset_north_m ?? 0,
+      gps_offset_east_m: config.gps_offset_east_m ?? 0,
     });
     setStatusMsg({ kind: '', text: '' });
   }
@@ -333,6 +350,13 @@ export default function CalibrationPanel({
               onChange={(v) => updateField('auto_brightness', v)}
               label="Enable LDR ambient light auto-brightness (GPIO 34)"
             />
+          </div>
+
+          <div className="cfg-full">
+            <h3 className="cfg-group-title">GPS Privacy &amp; Location Offset</h3>
+          </div>
+          <div className="cfg-full">
+            <GpsPrivacyControls value={form} onChange={(patch) => setForm((prev) => ({ ...prev, ...patch }))} />
           </div>
 
           <div className="cfg-actions">

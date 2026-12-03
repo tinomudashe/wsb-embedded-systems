@@ -726,6 +726,12 @@ def device_config_payload(device_id: str) -> dict | None:
     return {k: v for k, v in c.items() if not k.startswith("_")} if c else None
 
 
+def gps_privacy(device_id: str) -> dict:
+    """Active GPS consent/offset settings for a device (defaults to consent 'pending')."""
+    from .schemas import gps_privacy_from_config
+    return gps_privacy_from_config(get_config(device_id))
+
+
 # ---------------- users & profiles ----------------
 
 def get_user(username: str) -> dict | None:
