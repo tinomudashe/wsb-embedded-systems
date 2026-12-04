@@ -11,17 +11,8 @@
 /* Color settings */
 #define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565
 
-/* Memory & Stdlib:
- * On ESP32, give LVGL a dedicated 36 KB static TLSF pool so Core 0 Wi-Fi/BLE
- * heap spikes can never starve LVGL draw tasks. */
-#ifdef UI_SIMULATOR_SDL
-    #define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
-#else
-    #define LV_USE_STDLIB_MALLOC LV_STDLIB_BUILTIN
-    #define LV_MEM_SIZE          (44U * 1024U)
-    #define LV_MEM_POOL_INCLUDE  <stdlib.h>
-    #define LV_MEM_POOL_ALLOC    malloc
-#endif
+/* Memory & Stdlib: single-active-viewport UI uses ~13 KB on ESP32 */
+#define LV_USE_STDLIB_MALLOC    LV_STDLIB_CLIB
 #define LV_USE_STDLIB_STRING    LV_STDLIB_CLIB
 #define LV_USE_STDLIB_SPRINTF   LV_STDLIB_CLIB
 
