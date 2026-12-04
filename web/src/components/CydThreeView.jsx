@@ -5,7 +5,7 @@ import { SelectField } from './FormControls';
 import { aqiCategory, fmt } from './MetricCards';
 import { formatDuration } from './CalibrationPanel';
 
-const PAGE_LABELS = ['Env', 'GPS', 'QR/Wi-Fi', 'System'];
+const PAGE_LABELS = ['Climate', 'Ride', 'Connect', 'System'];
 const LED_CYCLE = ['auto', 'blue', 'green', 'red', 'off'];
 const CAMERA_PRESET_OPTIONS = [
   { value: 'angled', label: 'Camera: 3D Angled View' },
@@ -141,7 +141,7 @@ function paintTftCanvas(
     ctx.fillStyle = '#09090b';
     ctx.fillRect(0, 0, 320, 240);
     ctx.fillStyle = '#a1a1aa';
-    ctx.font = 'bold 12px Roboto, sans-serif';
+    ctx.font = '600 12px Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText('SCREEN SLEEP (CLICK TO WAKE)', 160, 120);
@@ -152,51 +152,34 @@ function paintTftCanvas(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, 320, 240);
 
-  // Top Status Bar (0..24, Solid Merito Blue #0066FF)
+  // Top Status Bar (0..26, Solid Merito Blue #0066FF)
   ctx.fillStyle = '#0066ff';
-  ctx.fillRect(0, 0, 320, 24);
+  ctx.fillRect(0, 0, 320, 26);
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 10px Roboto, sans-serif';
-  ctx.textAlign = 'left';
+  roundRect(ctx, 5, 4, 54, 18, 3);
+  ctx.fill();
+  ctx.fillStyle = '#0052cc';
+  ctx.font = '600 9.5px Inter, sans-serif';
+  ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('WSB MERITO', 6, 12);
-
-  if (apPreview) {
-    ctx.fillStyle = '#ffffff';
-    roundRect(ctx, 74, 4, 52, 16, 3);
-    ctx.fill();
-    ctx.fillStyle = '#0066ff';
-    ctx.font = 'bold 8.5px "Roboto Mono", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('AP SETUP', 100, 12);
-  } else {
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 9.5px "Roboto Mono", monospace';
-    ctx.textAlign = 'left';
-    ctx.fillText(`${activeData.rssi}dB`, 78, 12);
-  }
+  ctx.fillText('MERITO', 32, 13);
 
   ctx.fillStyle = '#ffffff';
-  roundRect(ctx, 130, 4, 34, 16, 3);
-  ctx.fill();
-  ctx.fillStyle = '#0066ff';
-  ctx.font = 'bold 8.5px "Roboto Mono", monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('MQTT', 147, 12);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 9.5px "Roboto Mono", monospace';
+  ctx.font = '400 10px Inter, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText(activeData.fix ? `GPS:${activeData.sats}` : 'NOGPS', 170, 12);
-  ctx.fillText(new Date().toISOString().slice(11, 19), 216, 12);
+  ctx.fillText(apPreview ? 'Hotspot' : 'Online', 66, 13);
+  ctx.fillText(activeData.fix ? `GPS:${activeData.sats}` : 'Wait', 132, 13);
+
+  ctx.font = '500 10px "IBM Plex Mono", monospace';
+  ctx.fillText(new Date().toISOString().slice(11, 16), 204, 13);
 
   ctx.fillStyle = '#ffffff';
-  roundRect(ctx, 274, 4, 40, 16, 3);
+  roundRect(ctx, 266, 4, 48, 18, 3);
   ctx.fill();
-  ctx.fillStyle = '#0066ff';
+  ctx.fillStyle = '#0052cc';
   ctx.textAlign = 'center';
-  ctx.fillText(`Q:${activeData.buffered}`, 294, 12);
+  ctx.fillText(`Q:${activeData.buffered}`, 290, 13);
 
   function drawCard(x, y, w, h, accentH = 3) {
     ctx.fillStyle = '#ffffff';
@@ -218,7 +201,7 @@ function paintTftCanvas(
     drawCard(6, 88, 151, 56);
     drawCard(163, 88, 151, 56);
 
-    ctx.font = 'bold 8.5px Roboto, sans-serif';
+    ctx.font = '400 8.5px Inter, sans-serif';
     ctx.fillStyle = '#52525b';
     ctx.textAlign = 'left';
     ctx.fillText('TEMPERATURE', 14, 39);
@@ -227,7 +210,7 @@ function paintTftCanvas(
     ctx.fillText('AIR QUALITY', 171, 99);
 
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#0066ff';
+    ctx.fillStyle = '#0052cc';
     ctx.fillText('BME280', 149, 39);
     ctx.fillText(`Alt:${fmt(activeData.baroAlt, 0)}m`, 149, 99);
 
@@ -236,28 +219,28 @@ function paintTftCanvas(
     roundRect(ctx, 248, 93, 59, 13, 3);
     ctx.fill();
     ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 7.5px Roboto, sans-serif';
+    ctx.font = '600 7.5px Inter, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(catName, 277.5, 99.5);
 
     ctx.textAlign = 'left';
-    ctx.font = 'bold 20px Roboto, sans-serif';
+    ctx.font = '500 19px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#09090b';
-    ctx.fillText(`${fmt(activeData.temp, 1)} C`, 14, 63);
+    ctx.fillText(`${fmt(activeData.temp, 1)} °C`, 14, 63);
 
-    ctx.fillStyle = '#0066ff';
+    ctx.fillStyle = '#0052cc';
     ctx.fillText(`${fmt(activeData.hum, 1)} %`, 171, 63);
 
     ctx.fillStyle = '#09090b';
     ctx.fillText(`${fmt(activeData.pres, 1)}`, 14, 123);
-    ctx.font = 'bold 9px Roboto, sans-serif';
+    ctx.font = '400 9px Inter, sans-serif';
     ctx.fillStyle = '#52525b';
     ctx.fillText('hPa', 124, 125);
 
-    ctx.font = 'bold 20px Roboto, sans-serif';
+    ctx.font = '500 19px "IBM Plex Mono", monospace';
     ctx.fillStyle = '#09090b';
     ctx.fillText(`${fmt(activeData.aqi, 0)}`, 171, 121);
-    ctx.font = '9px Roboto, sans-serif';
+    ctx.font = '400 9px Inter, sans-serif';
     ctx.fillStyle = '#52525b';
     ctx.fillText('Src: bme280_iaq', 171, 136);
 
@@ -451,12 +434,12 @@ function paintTftCanvas(
     ctx.fillText(tftToast, 160, 41);
   }
 
-  ctx.fillStyle = '#f4f4f5';
-  ctx.fillRect(0, 212, 320, 28);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 208, 320, 32);
   ctx.strokeStyle = '#e4e4e7';
   ctx.beginPath();
-  ctx.moveTo(0, 212);
-  ctx.lineTo(320, 212);
+  ctx.moveTo(0, 208);
+  ctx.lineTo(320, 208);
   ctx.stroke();
 
   PAGE_LABELS.forEach((label, idx) => {
@@ -464,12 +447,13 @@ function paintTftCanvas(
     const isAct = page === idx;
     if (isAct) {
       ctx.fillStyle = '#0066ff';
-      ctx.fillRect(bx, 213, 80, 27);
+      roundRect(ctx, bx + 2, 211, 76, 26, 4);
+      ctx.fill();
     }
     ctx.fillStyle = isAct ? '#ffffff' : '#52525b';
-    ctx.font = `${isAct ? 'bold' : '500'} 11px Roboto, sans-serif`;
+    ctx.font = `${isAct ? '600' : '400'} 11px Inter, sans-serif`;
     ctx.textAlign = 'center';
-    ctx.fillText(label, bx + 40, 226.5);
+    ctx.fillText(label, bx + 40, 224.5);
   });
 
   if (screenState === 'dim') {

@@ -11,7 +11,7 @@
 #endif
 
 // Firmware metadata
-#define FW_VERSION "1.3.1"
+#define FW_VERSION "1.4.0"
 
 // BLE GATT service & characteristic UUIDs + idle timeout
 #define BLE_ADV_IDLE_TIMEOUT_MS 300000UL

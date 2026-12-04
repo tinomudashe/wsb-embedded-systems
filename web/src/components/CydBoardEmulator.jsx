@@ -5,8 +5,8 @@ import { formatDuration } from './CalibrationPanel';
 import { aqiCategory, fmt } from './MetricCards';
 import CydThreeView from './CydThreeView';
 
-const PAGE_LABELS = ['Env', 'GPS', 'QR/Wi-Fi', 'System'];
-const PAGE_TITLES = ['Environment', 'GPS Fix', 'QR & Wi-Fi', 'System Info'];
+const PAGE_LABELS = ['Climate', 'Ride', 'Connect', 'System'];
+const PAGE_TITLES = ['Climate', 'Ride & GPS', 'Connect', 'System'];
 const LED_OPTIONS = [
   { key: 'auto', label: 'Auto' },
   { key: 'blue', label: 'Blue' },
@@ -33,10 +33,10 @@ const DRAWER_CATEGORY_OPTIONS = [
 ];
 
 const SCREEN_TAB_OPTIONS = [
-  { value: 0, label: '0 · Environment (Temp, RH, hPa, AQI)' },
-  { value: 1, label: '1 · GPS Fix & Coordinates' },
-  { value: 2, label: '2 · QR Pairing & Wi-Fi Setup' },
-  { value: 3, label: '3 · System Info & Ride Recorder' },
+  { value: 0, label: '0 · Climate (Temp, RH, hPa, AQI)' },
+  { value: 1, label: '1 · Ride & GPS Coordinates' },
+  { value: 2, label: '2 · Connect (QR, Bluetooth, Hotspot)' },
+  { value: 3, label: '3 · System & Diagnostics' },
 ];
 
 const SCREEN_POWER_OPTIONS = [
